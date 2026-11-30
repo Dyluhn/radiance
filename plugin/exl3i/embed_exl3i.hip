@@ -20,6 +20,7 @@
 #include "embed_exl3i.h"
 #include "exl3dense_device.hip.h"
 #include "exl3i_decode.h"
+#include "exl3i_gf2.hip.h"
 #include "rad_plugin.h"
 
 namespace {
@@ -78,7 +79,9 @@ __device__ __forceinline__ long long first_of(const int32_t* tok, long long m, i
 
 template <int CB>
 __device__ __forceinline__ void fill_lut(Lds& L, int t) {
-    for (int i = t; i < 1021; i += 256) L.lut[i] = cb_value_s<CB>((unsigned)i);
+    if constexpr (CB == EXL3I_CB_MAD) {
+        for (int i = t; i < 1021; i += 256) L.lut[i] = cb_value_s<CB>((unsigned)i);
+    }
 }
 
 /* Columns [128 g, 128 g + 128) of stored row n into xr (the token's output row), exactly exl3i_decode_rows' values: the
@@ -121,7 +124,10 @@ __device__ __forceinline__ void chunk(const EmbedExl3iCall& c, Lds& L, long long
         for (int rt = 0; rt < 16; ++rt) {
             const unsigned long long w2 = ((unsigned long long)tw[wa[rt]] << 32) | tw[wb[rt]];
             const unsigned state = ((unsigned)(w2 >> sh[rt]) & 0xFFFFu) ^ salt[rt];
-            v[rt] = L.lut[embed_index<CB>(state)];
+            if constexpr (CB == EXL3I_CB_GF2)
+                v[rt] = half_to_float((uint16_t)exl3i_gf2_val_u16_const(state));
+            else
+                v[rt] = L.lut[embed_index<CB>(state)];
         }
         /* exl3_had128 over the row's 128 columns: element 16 s + rt; stages 1..8 inside the thread */
 #pragma unroll
@@ -230,12 +236,14 @@ extern "C" int embed_exl3i_device_launch(const RadArgs* a, RadStream stream) {
         const dim3 grid((unsigned)c.M, (unsigned)(c.n_embd / 128));
         switch (c.cb) {
         case EXL3I_CB_MAD:    hipLaunchKernelGGL(embed_exl3i_cols<EXL3I_CB_MAD>, grid, dim3(256), 0, st, c); break;
+        case EXL3I_CB_GF2:    hipLaunchKernelGGL(embed_exl3i_cols<EXL3I_CB_GF2>, grid, dim3(256), 0, st, c); break;
         default: return RAD_E_INVAL;
         }
     } else {
         const dim3 grid((unsigned)c.M);
         switch (c.cb) {
         case EXL3I_CB_MAD:    hipLaunchKernelGGL(embed_exl3i_rows<EXL3I_CB_MAD>, grid, dim3(256), 0, st, c); break;
+        case EXL3I_CB_GF2:    hipLaunchKernelGGL(embed_exl3i_rows<EXL3I_CB_GF2>, grid, dim3(256), 0, st, c); break;
         default: return RAD_E_INVAL;
         }
         hipLaunchKernelGGL(embed_exl3i_copy, grid, dim3(256), 0, st, c);

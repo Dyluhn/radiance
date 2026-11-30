@@ -48,7 +48,11 @@ public:
      * checkpoint this reader understands. */
     static Source* open(const std::string& dir, std::string* why);
 
-    int64_t n_layers() const { return n_layers_; }   /* text_config.num_hidden_layers */
+    int64_t n_layers() const { return n_layers_; }   /* text_config.num_hidden_layers (or body manifest) */
+    bool is_body() const { return is_body_; }
+    const std::string& body_codebook() const { return body_codebook_; }
+    const std::string& body_ab_codebook() const { return body_ab_codebook_; }
+    const std::string& body_cb_header() const { return body_cb_header_; }
 
     /* Look a tensor up: 1 found, 0 absent, -1 error (`why`). */
     int find(const std::string& name, Tensor* out, std::string* why);
@@ -56,12 +60,20 @@ public:
     bool read(const Tensor& t, void* dst, std::string* why) const;
 
 private:
+    struct Where {
+        std::string file;
+        std::string key;   /* tensor name inside `file` (same as logical name, or bare "trellis"/"suh"/"svh" in body) */
+    };
     bool load_shard(const std::string& file, std::string* why);   /* with mu_ held */
 
     std::string dir_;
     int64_t n_layers_ = -1;
+    bool is_body_ = false;
+    std::string body_codebook_;
+    std::string body_ab_codebook_;
+    std::string body_cb_header_;
     std::mutex mu_;
-    std::unordered_map<std::string, std::string> where_;   /* tensor name -> shard file */
+    std::unordered_map<std::string, Where> where_;   /* logical tensor name -> shard file & internal key */
     std::unordered_map<std::string, std::unordered_map<std::string, Tensor>> shards_;
 };
 

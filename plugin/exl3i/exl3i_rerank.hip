@@ -20,6 +20,7 @@
 #include "exl3i_rerank_dev.h"
 #include "exl3i_rerank.h"
 #include "exl3i_decode.h"
+#include "exl3i_gf2.hip.h"
 #include "rad_abi.h"
 
 namespace {
@@ -36,12 +37,16 @@ __device__ __forceinline__ int tile_pos(int r, int c) {
   return 8 * lane + j;
 }
 
-// A state's value: mad's grid index q (the int8 grid; the step is applied after the sum).
+// A state's value: mad's grid index q (step applied after sum) or gf2's exact fp16 value.
 template <int CB>
 __device__ __forceinline__ float value_of(unsigned state) {
-  static_assert(CB == EXL3I_CB_MAD, "the rerank row serves mad");
-  const unsigned h = (state * EXL3I_MAD_A + EXL3I_MAD_B) & 0x3F3F3F3Fu;
-  return (float)((int)__builtin_amdgcn_sad_u8(h, 0u, 0u) - 126);
+  static_assert(CB == EXL3I_CB_MAD || CB == EXL3I_CB_GF2, "the rerank row serves mad and gf2");
+  if constexpr (CB == EXL3I_CB_GF2) {
+    return h2f((uint16_t)exl3i_gf2_val_u16_const(state));
+  } else {
+    const unsigned h = (state * EXL3I_MAD_A + EXL3I_MAD_B) & 0x3F3F3F3Fu;
+    return (float)((int)__builtin_amdgcn_sad_u8(h, 0u, 0u) - 126);
+  }
 }
 
 __device__ __forceinline__ bool rr_valid(int64_t g, const Exl3iRerankCall& c) {
@@ -155,7 +160,10 @@ __global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
   __syncthreads();
   if (!hf) {
     const float a = __fadd_rn(acc, part[i]);
-    part[i] = __fmul_rn(a, h2f(0x26EE));   // the grid step (mad's DQ form); own slot: read above by this thread only
+    if constexpr (CB == EXL3I_CB_MAD)
+      part[i] = __fmul_rn(a, h2f(0x26EE));   // the grid step (mad's DQ form); own slot: read above by this thread only
+    else
+      part[i] = a;
   }
   __syncthreads();
   if (t == 0) {
@@ -238,6 +246,7 @@ extern "C" int exl3i_launch_rerank(const Exl3iRerankCall* c, void* stream) {
   const dim3 grid((unsigned)c->R, (unsigned)c->M);
   switch (c->cb) {
   case EXL3I_CB_MAD:    hipLaunchKernelGGL(rr_score<EXL3I_CB_MAD>, grid, dim3(256), lds, st, *c); break;
+  case EXL3I_CB_GF2:    hipLaunchKernelGGL(rr_score<EXL3I_CB_GF2>, grid, dim3(256), lds, st, *c); break;
   default: return RAD_E_INVAL;
   }
   hipLaunchKernelGGL(rr_sort, dim3((unsigned)c->M), dim3(256), 0, st, *c);

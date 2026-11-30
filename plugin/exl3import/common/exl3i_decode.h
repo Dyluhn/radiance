@@ -26,19 +26,22 @@
 extern "C" {
 #endif
 
-#define EXL3I_DECODE_API_VERSION 4   /* 4: the codebook enum is mad alone */
+#define EXL3I_DECODE_API_VERSION 4   /* 4: mad and gf2 codebooks */
 
-enum { EXL3I_CB_MAD = 0 };   /* the one codebook */
+enum { EXL3I_CB_MAD = 0, EXL3I_CB_GF2 = 1 };
 /* mad's constants: the hash's multiplier (< 2^24) and addend */
 #define EXL3I_MAD_A 0xD0474Bu
 #define EXL3I_MAD_B 0x2545F491u
 enum { EXL3I_M_MIN = 2, EXL3I_M_MAX = 128 };   /* rates 1/8 .. 8 */
 
 static inline const char* exl3i_codebook_name(int cb) {
-    return cb == EXL3I_CB_MAD ? "mad" : 0;
+    return cb == EXL3I_CB_MAD ? "mad" : cb == EXL3I_CB_GF2 ? "gf2" : 0;
 }
 static inline int exl3i_codebook_from_name(const char* s) {
-    return s && !strcmp(s, "mad") ? EXL3I_CB_MAD : -1;   /* mad is the one codebook */
+    if (!s) return -1;
+    if (!strcmp(s, "mad")) return EXL3I_CB_MAD;
+    if (!strcmp(s, "gf2")) return EXL3I_CB_GF2;
+    return -1;
 }
 /* A rate this format has: m even, 2 <= m <= 128 (at m = 128 no extra bits, K8). */
 static inline int exl3i_rate_ok(int m) { return m >= EXL3I_M_MIN && m <= EXL3I_M_MAX && m % 2 == 0; }
@@ -66,12 +69,15 @@ static inline int exl3i_rate_parse(const char* s) {
  * floor((i + 1) n / 16) - floor(i n / 16) = 1. n = 0: integer K. */
 int exl3i_mask(int n);
 
-/* A 16-bit state's value in codebook cb, as fp16 bits (mad; 0 for any other cb). */
+/* A 16-bit state's value in codebook cb, as fp16 bits (mad, gf2; 0 for any other cb). */
 uint16_t exl3i_codebook_value(uint32_t state, int cb);
 /* mad: S, the byte sum of a state's masked hash (q = S - 126); the int8 grid index q of a state's value (mad: value
  * fp16(q 4 K_INV)), what the integer kernels multiply; 0 for any other cb. */
 uint32_t exl3i_mad_sum(uint32_t state);
 int exl3i_codebook_q(uint32_t state, int cb);
+/* gf2 (T57b): 12-bit upper-triangular GF(2) index of a 16-bit state, and exact 4120-byte header check. */
+uint32_t exl3i_gf2_index(uint32_t state);
+int exl3i_gf2_header_ok(const void* buf, size_t n);
 
 /* One tile (m / 2 u32 words) -> its 256 values (fp16 bits) in RING order (exl3_pos_to_tile places them); the states
  * too when `states` is not null. -1 for a bad rate or codebook. */

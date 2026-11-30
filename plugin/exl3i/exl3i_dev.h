@@ -28,9 +28,10 @@ typedef struct Exl3iGemm {
     int32_t     xq_plane;
 } Exl3iGemm;
 
-/* The dense launch (mad, the one codebook; exl3i_nt_mad.hip). RAD_OK or a negative RAD_E_*; never allocates or
- * synchronises. npw: column tiles a wave (1, 2, 4). */
+/* The dense launches (mad, gf2; exl3i_nt_mad.hip, exl3i_nt_gf2.hip). RAD_OK or a negative RAD_E_*;
+ * never allocates or synchronises. npw: column tiles a wave (1, 2, 4). */
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* stream);
+int exl3i_launch_nt_gf2(const Exl3iGemm* a, int npw, void* stream);
 
 /* The byte-sum GEMV (exl3i_mad.hip.h; mad, act a8g128, 1 .. 8 rows): the rows quantised into g.xr, per matrix (2 for a
  * stacked gate_up) and row exl3i_mad_row_bytes(K): xb int32 [K], sa f32 [K / 128], bias int32 [K / 128][2] (256-B

@@ -58,7 +58,7 @@ static int nt_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
 
 static const RadConstraint c_nt[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad gf2"),
     RAD_CIN("act", "f16"),      /* the f16 WMMA row; the int8 / int4 activation modes are other rows' */
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 128),
@@ -89,7 +89,7 @@ static const RadConstraint c_rr[] = {
     RAD_CGE("M", 1),
     RAD_CGE("R", 1),
     RAD_CLE("R", EXL3I_RERANK_MAX_R),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad gf2"),
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 128),
 };
@@ -105,7 +105,7 @@ static const RadConstraint c_embed_tq[] = {
 static const RadConstraint c_embed_exl3i[] = {
     RAD_CDIV("n_embd", 128),
     RAD_CDIV("n_vocab", 128),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad gf2"),
 };
 #define N_EMBED_EXL3I (int)(sizeof c_embed_exl3i / sizeof c_embed_exl3i[0])
 

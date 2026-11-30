@@ -277,11 +277,11 @@ struct OptsI {
 const char kNameI[] = "exl3i";
 const RadQuantOption kOptionsI[] = {
     {"src", RAD_P_STR, nullptr,
-     "the level directory the planes are imported from: ourq.py's output (or any exllamav3 "
-     "layout): config.json, model.safetensors.index.json and safetensors shards"},
+     "the level directory the planes are imported from: ourq.py / exllamav3 layout (config.json + "
+     "safetensors) or a T65/T68 per-tensor body directory (manifest.json / body.json + <key>.safetensors)"},
     {"codebook", RAD_P_STR, nullptr,
-     "mad (required: the trellis does not say which; checked against src/stamp.json when "
-     "present)"},
+     "mad | gf2 (required: the trellis does not say which; checked against src/stamp.json or "
+     "manifest.json / cb_gf2.bin when present)"},
     {"rate", RAD_P_STR, nullptr,
      "K as text (2.25, 0.5, 4): every imported trellis must be at this rate"},
     {"rows", RAD_P_STR, nullptr,
@@ -298,7 +298,7 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
         else if (!std::strcmp(k, "codebook") && str) {
             out->cb = exl3i_codebook_from_name(o[i].sval);
             if (out->cb < 0) {
-                *why = std::string("codebook=") + o[i].sval + " is not mad (the one codebook)";
+                *why = std::string("codebook=") + o[i].sval + " is not mad or gf2";
                 return false;
             }
         } else if (!std::strcmp(k, "rate") && str) {
@@ -323,7 +323,7 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
     }
     if (out->src.empty()) { *why = "src=DIR (the level) is required"; return false; }
     if (out->cb < 0) {
-        *why = "codebook= is required (mad: the trellis does not say)";
+        *why = "codebook= is required (mad or gf2: the trellis does not say)";
         return false;
     }
     return true;
@@ -354,13 +354,56 @@ bool stamp_num(const exl3::Json* j, unsigned long long* v) {
     return e && !*e && !j->str.empty();
 }
 
-/* The level's own record of its codebook (stamp.json, the last run's args.codebook): true when it
- * agrees with cb or the directory has no stamp; false with `why` otherwise. */
-bool stamp_agrees(const std::string& dir, int cb, std::string* why) {
+/* Check a GF2 codebook header file (cb_gf2.bin / codebook.bin) against the frozen T57b constants. */
+bool gf2_header_agrees(const std::string& path, std::string* why) {
+    std::string blob, err;
+    if (!exl3::read_file(path, &blob, &err)) {
+        *why = path + ": cannot read GF2 codebook header (" + err + ")";
+        return false;
+    }
+    if (!exl3i_gf2_header_ok(blob.data(), blob.size())) {
+        *why = path + ": GF2 codebook header bytes do not match the frozen T57b codebook";
+        return false;
+    }
+    return true;
+}
+
+/* The level's own record of its codebook (stamp.json, or manifest.json / body.json + cb_gf2.bin
+ * for per-tensor body directories): true when it agrees with cb or the directory has no stamp;
+ * false with `why` otherwise. */
+bool stamp_agrees(const std::string& dir, const exl3::Source* src, const Name& nm, int cb,
+                  std::string* why) {
+    if (src && src->is_body()) {
+        const bool is_ab = nm.part[0] && std::strcmp(nm.part[0], "linear_attn.in_proj_ab") == 0;
+        const std::string& have = (is_ab && !src->body_ab_codebook().empty())
+                                      ? src->body_ab_codebook()
+                                      : src->body_codebook();
+        if (!have.empty()) {
+            const int hc = (have == "mad" || have == "hash") ? EXL3I_CB_MAD
+                         : (have == "gf2")                   ? EXL3I_CB_GF2
+                                                             : -1;
+            if (hc != cb) {
+                *why = dir + " records codebook " + have + " in its manifest; the recipe says "
+                       "codebook=" + exl3i_codebook_name(cb);
+                return false;
+            }
+        }
+        if (cb == EXL3I_CB_GF2 && !src->body_cb_header().empty())
+            return gf2_header_agrees(src->body_cb_header(), why);
+        return true;
+    }
     exl3::Json j;
     const exl3::Json* args = nullptr;
     const int st = read_stamp(dir, &j, &args, why);
-    if (st <= 0) return st == 0;
+    if (st < 0) return false;
+    if (st == 0) {
+        if (cb == EXL3I_CB_GF2) {
+            std::string tmp;
+            if (exl3::read_file(dir + "/cb_gf2.bin", &tmp, &tmp))
+                return gf2_header_agrees(dir + "/cb_gf2.bin", why);
+        }
+        return true;
+    }
     const exl3::Json* c = args ? args->get("codebook") : nullptr;
     const std::string have = c && c->kind == exl3::Json::Str ? c->str : std::string();
     if (have.empty()) {
@@ -368,7 +411,9 @@ bool stamp_agrees(const std::string& dir, int cb, std::string* why) {
                      "readable)";
         return false;
     }
-    const int hc = have == "mad" || have == "hash" ? EXL3I_CB_MAD : -1;   /* else: none here */
+    const int hc = (have == "mad" || have == "hash") ? EXL3I_CB_MAD
+                 : (have == "gf2")                   ? EXL3I_CB_GF2
+                                                     : -1;   /* else: none here */
     if (hc == EXL3I_CB_MAD && args) {
         /* The code's constants where the level records them -- rxq: args.mad {a, b} as hex text;
          * ourq --codebook mad: args.mad_a / mad_b; ourq --codebook hash: args.hash "A-B[-map]" --
@@ -395,6 +440,11 @@ bool stamp_agrees(const std::string& dir, int cb, std::string* why) {
         *why = dir + " was quantized with codebook " + have + " (stamp.json); the recipe says "
                "codebook=" + exl3i_codebook_name(cb);
         return false;
+    }
+    if (cb == EXL3I_CB_GF2) {
+        std::string tmp;
+        if (exl3::read_file(dir + "/cb_gf2.bin", &tmp, &tmp))
+            return gf2_header_agrees(dir + "/cb_gf2.bin", why);
     }
     return true;
 }
@@ -569,7 +619,7 @@ int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI
     }
     *s = exl3::Source::open(op->src, &why);
     if (!*s) { say(w->name, why); return RAD_E_FORMAT; }
-    if (!stamp_agrees(op->src, op->cb, &why)) { say(w->name, why); return RAD_E_DTYPE; }
+    if (!stamp_agrees(op->src, *s, *nm, op->cb, &why)) { say(w->name, why); return RAD_E_DTYPE; }
     if (op->r16 && (nm->stacked || w->rows % 128)) {
         say(w->name, "rows=r16: rows in 128s, not stacked");
         return RAD_E_SHAPE;

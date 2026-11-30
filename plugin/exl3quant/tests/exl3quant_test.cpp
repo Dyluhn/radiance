@@ -5,6 +5,7 @@
 #include "rad_quant.h"
 #include "exl3_decode.h"
 #include "exl3i_encoding.h"
+#include "exl3i_gf2.h"
 
 #include <cmath>
 #include <cstdint>
@@ -775,6 +776,148 @@ void test_exl3i_moe_gemma4() {
           "exl3i moe gemma4: layer 1 expert 2's own source tiles");
 }
 
+/* ------------------------------------------------------------------ exl3i, codebook gf2 (stamp + T68 body dir) */
+std::string DIRG_STAMP, DIRG_BODY, DIRG_BADHDR;
+
+void write_body_st(const std::string& dir, const std::string& fname, int k, int n, int m, uint32_t seed,
+                   std::vector<char>* tr_out = nullptr) {
+    st_all.clear(); st_off = 0;
+    std::vector<char> tr((size_t)(k / 16) * (n / 16) * m * 2);
+    uint32_t x = seed;
+    for (size_t i = 0; i + 4 <= tr.size(); i += 4) { x = x * 1664525u + 1013904223u; std::memcpy(tr.data() + i, &x, 4); }
+    st_tensor("trellis", "I16", {k / 16, n / 16, m}, tr);
+    std::vector<int16_t> suh(k), svh(n);
+    for (int i = 0; i < k; ++i) suh[i] = (int16_t)(0x3C00 + (i % 64));
+    for (int i = 0; i < n; ++i) svh[i] = (int16_t)(0x3C00 - (i % 32));
+    st_num("suh", "F16", {k}, suh);
+    st_num("svh", "F16", {n}, svh);
+    std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
+    for (auto& t : st_all) h += "," + t.header;
+    h += "}";
+    std::string body(8, (char)0);
+    for (int i = 0; i < 8; ++i) body[i] = (char)((uint64_t)h.size() >> (8 * i));
+    body += h;
+    for (auto& t : st_all) body.append(t.data.data(), t.data.size());
+    std::string save = DIR; DIR = dir;
+    put(fname, body.data(), body.size());
+    DIR = save;
+    if (tr_out) *tr_out = std::move(tr);
+}
+
+void write_gf2_hdr(const std::string& dir, bool corrupt) {
+    static const uint16_t k_masks[EXL3I_GF2_NB] = EXL3I_GF2_MASKS_INIT;
+    static const uint16_t k_pos[2048] = EXL3I_GF2_POS_INIT;
+    std::vector<uint8_t> blob(EXL3I_GF2_HEADER_BYTES);
+    for (int i = 0; i < EXL3I_GF2_NB; ++i) { blob[2 * i] = (uint8_t)(k_masks[i] & 0xFF); blob[2 * i + 1] = (uint8_t)(k_masks[i] >> 8); }
+    for (int i = 0; i < 2048; ++i) { blob[24 + 2 * i] = (uint8_t)(k_pos[i] & 0xFF); blob[24 + 2 * i + 1] = (uint8_t)(k_pos[i] >> 8); }
+    if (corrupt) blob[42] ^= 1u;
+    std::string save = DIR; DIR = dir;
+    put("cb_gf2.bin", blob.data(), blob.size());
+    DIR = save;
+}
+
+void test_exl3i_gf2() {
+    /* 1. standard stamp.json level with codebook gf2 */
+    build_level_i4(&DIRG_STAMP, "[{\"stamp\": \"g\", \"args\": {\"codebook\": \"gf2\"}}]", true);
+    RadEncoding e;
+    int m = 0, cb = 0, stk = 0;
+    int64_t r = 0, c = 0;
+    Opts og = base(DIRG_STAMP); og.s("codebook", "gf2");
+    Opts om = base(DIRG_STAMP); om.s("codebook", "mad");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, og, &e) == RAD_OK &&
+          exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+          cb == EXL3I_CB_GF2 && m == 32 && !std::strcmp(e.transform, "gf2/h128/k2"),
+          "exl3i gf2: stamp level encodes as gf2/h128/k2");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, om, &e) == RAD_E_DTYPE,
+          "exl3i gf2: codebook=mad refused against gf2 stamp");
+
+    /* 2. T68 per-tensor body/ directory (manifest.json + cb_gf2.bin + <key>.safetensors) */
+    DIRG_BODY = std::tmpnam(nullptr);
+    DIRG_BADHDR = std::tmpnam(nullptr);
+    if (std::system(("mkdir -p '" + DIRG_BODY + "' '" + DIRG_BADHDR + "' 2>&1").c_str()) != 0) exit(2);
+    std::vector<char> tr_dn, tr_gt, tr_up, tr_hd;
+    write_body_st(DIRG_BODY, "model.language_model.layers.0.mlp.down_proj.safetensors", 256, 128, 50, 301, &tr_dn);  /* K3.125 */
+    write_body_st(DIRG_BODY, "model.language_model.layers.0.mlp.gate_proj.safetensors", 128, 256, 36, 302, &tr_gt);  /* K2.25 */
+    write_body_st(DIRG_BODY, "model.language_model.layers.0.mlp.up_proj.safetensors",   128, 256, 36, 303, &tr_up);  /* K2.25 */
+    write_body_st(DIRG_BODY, "lm_head.safetensors",                                     128, 256, 80, 304, &tr_hd);  /* K5 */
+    write_gf2_hdr(DIRG_BODY, false);
+    const std::string mf =
+        "{\"ticket\":\"T68\",\"codebook\":\"gf2\",\"cb_header\":\"cb_gf2.bin\",\"n_layers\":1,\"parts\":{"
+        "\"model.language_model.layers.0.mlp.down_proj\":{\"file\":\"model.language_model.layers.0.mlp.down_proj.safetensors\"},"
+        "\"model.language_model.layers.0.mlp.gate_proj\":{\"file\":\"model.language_model.layers.0.mlp.gate_proj.safetensors\"},"
+        "\"model.language_model.layers.0.mlp.up_proj\":{\"file\":\"model.language_model.layers.0.mlp.up_proj.safetensors\"},"
+        "\"lm_head\":{\"file\":\"lm_head.safetensors\"}}}";
+    { std::string save = DIR; DIR = DIRG_BODY; put_str("manifest.json", mf); DIR = save; }
+
+    /* bad header body */
+    write_body_st(DIRG_BADHDR, "model.language_model.layers.0.mlp.down_proj.safetensors", 256, 128, 50, 301);
+    write_gf2_hdr(DIRG_BADHDR, true);
+    { std::string save = DIR; DIR = DIRG_BADHDR; put_str("manifest.json", mf); DIR = save; }
+
+    Opts ob = base(DIRG_BODY); ob.s("codebook", "gf2");
+    Opts obm = base(DIRG_BODY); obm.s("codebook", "mad");
+    Opts obbad = base(DIRG_BADHDR); obbad.s("codebook", "gf2");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, obm, &e) == RAD_E_DTYPE,
+          "exl3i gf2 body: codebook=mad refused against gf2 manifest");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, obbad, &e) == RAD_E_DTYPE,
+          "exl3i gf2 body: corrupted cb_gf2.bin refused");
+
+    /* down K3.125 */
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, ob, &e) == RAD_OK &&
+          !std::strcmp(e.transform, "gf2/h128/k3.125"), "exl3i gf2 body: down K3.125 encodes");
+    std::vector<std::vector<char>> pl;
+    check(quant_i(e, "blk.0.ffn_down.weight", 128, 256, ob, &pl) == RAD_OK, "exl3i gf2 body: down imports");
+    {
+        const auto ref = what_from_source(tr_dn, 256, 128, 50, EXL3I_CB_GF2);
+        Exl3iView v{};
+        v.rows = 128; v.cols = 256; v.m = 50; v.cb = EXL3I_CB_GF2;
+        v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
+        v.suh = reinterpret_cast<const uint16_t*>(pl[EXL3I_PLANE_SUH].data());
+        v.svh = reinterpret_cast<const uint16_t*>(pl[EXL3I_PLANE_SVH].data());
+        std::vector<float> got((size_t)128 * 256), full((size_t)128 * 256), want((size_t)128 * 256);
+        check(exl3i_decode_what_rows(&v, 0, 128, got.data()) == 0 && got == ref,
+              "exl3i gf2 body: down W_hat = source tiles");
+        std::vector<const void*> cp;
+        for (auto& p : pl) cp.push_back(p.data());
+        RadQuantWeight w = weight("blk.0.ffn_down.weight", 128, 256);
+        check(QI->decode(&e, &w, cp.data(), 0, 128, full.data()) == RAD_OK &&
+              exl3i_decode_rows(&v, 0, 128, want.data()) == 0 && full == want,
+              "exl3i gf2 body: decode hook = oracle");
+    }
+    /* stacked gate_up K2.25 */
+    check(enc_i("blk.0.ffn_gate_up.weight", 512, 128, ob, &e) == RAD_OK &&
+          !std::strcmp(e.transform, "gf2/h128/k2.25"), "exl3i gf2 body: stacked gate_up K2.25 encodes");
+    check(quant_i(e, "blk.0.ffn_gate_up.weight", 512, 128, ob, &pl) == RAD_OK, "exl3i gf2 body: gate_up imports");
+    {
+        const auto g = what_from_source(tr_gt, 128, 256, 36, EXL3I_CB_GF2);
+        const auto u = what_from_source(tr_up, 128, 256, 36, EXL3I_CB_GF2);
+        Exl3iView v{};
+        v.rows = 512; v.cols = 128; v.m = 36; v.cb = EXL3I_CB_GF2;
+        v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)512 * 128);
+        check(exl3i_decode_what_rows(&v, 0, 512, got.data()) == 0 &&
+              std::vector<float>(got.begin(), got.begin() + 256 * 128) == g &&
+              std::vector<float>(got.begin() + 256 * 128, got.end()) == u,
+              "exl3i gf2 body: gate_up stacked W_hat matches source");
+    }
+    /* lm_head K5 */
+    check(enc_i("output.weight", 256, 128, ob, &e) == RAD_OK &&
+          !std::strcmp(e.transform, "gf2/h128/k5"), "exl3i gf2 body: lm_head K5 encodes");
+    check(quant_i(e, "output.weight", 256, 128, ob, &pl) == RAD_OK, "exl3i gf2 body: lm_head imports");
+
+    /* cleanup temp files inside body dirs */
+    for (const char* f : {"manifest.json", "cb_gf2.bin",
+                          "model.language_model.layers.0.mlp.down_proj.safetensors",
+                          "model.language_model.layers.0.mlp.gate_proj.safetensors",
+                          "model.language_model.layers.0.mlp.up_proj.safetensors",
+                          "lm_head.safetensors"}) {
+        std::remove((DIRG_BODY + "/" + f).c_str());
+        std::remove((DIRG_BADHDR + "/" + f).c_str());
+    }
+    ::rmdir(DIRG_BODY.c_str());
+    ::rmdir(DIRG_BADHDR.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -796,11 +939,12 @@ int main(int argc, char** argv) {
 
     test_exl3i();
     test_exl3i_mad();
+    test_exl3i_gf2();
     test_exl3i_moe();
     test_exl3i_moe_gemma4();
     test_exl3i_r16();
 
-    for (const std::string* d : {&DIRI, &DIRMOE, &DIRMOE_G4, &DIRR, &DIRR_BAD, &DIRM[0], &DIRM[1], &DIRM[2], &DIRM[3], &DIRM[4], &DIRM[5]}) {
+    for (const std::string* d : {&DIRI, &DIRG_STAMP, &DIRMOE, &DIRMOE_G4, &DIRR, &DIRR_BAD, &DIRM[0], &DIRM[1], &DIRM[2], &DIRM[3], &DIRM[4], &DIRM[5]}) {
         std::remove((*d + "/config.json").c_str());
         std::remove((*d + "/stamp.json").c_str());
         std::remove((*d + "/model.safetensors").c_str());

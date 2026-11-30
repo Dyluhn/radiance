@@ -51,18 +51,39 @@ static uint16_t f2bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); u += 0x7FFF 
 static float bf2f(uint16_t b) { uint32_t u = (uint32_t)b << 16; float f; std::memcpy(&f, &u, 4); return f; }
 
 // ============================================================================= A: the decode policies alone
-template <class R>
+template <class R, bool USE_LDS = false>
 __global__ void k_dec(const unsigned* words, int m, unsigned short* out) {
     const int lane = threadIdx.x, tile = blockIdx.x;
     const R P(lane, m);
+    uint16_t* gf2_lds = nullptr;
+    if constexpr (USE_LDS && R::CBV == EXL3I_DEV_CB_GF2 && EXL3I_GF2_LDS_BYTES > 0) {
+        __shared__ uint16_t sl[EXL3I_GF2_LDS_BYTES > 0 ? EXL3I_GF2_LDS_BYTES / 2 : 1];
+        exl3i_gf2_lds_load(sl, lane, 32);
+        lds_barrier();
+        gf2_lds = sl;
+    }
     const unsigned* tw = words + (size_t)tile * R::words(m);
     unsigned w[2][R::NW];
     for (int r = 0; r < 2; r++)
         for (int x = 0; x < R::NW; x++) w[r][x] = tw[P.woff[r][x]];
     union { v8h f; unsigned short h[8]; } u;
-    u.f = P.decode(w);
+    u.f = P.template decode<false, USE_LDS>(w, gf2_lds);
     const int n = lane & 15, hh = lane >> 4, base = 32 * (n & 7) + 4 * (n >> 3) + 16 * hh;
     for (int e = 0; e < 8; e++) out[(size_t)tile * 256 + base + 8 * ((e >> 1) & 1) + (e & 1) + 2 * (e >> 2)] = u.h[e];
+}
+
+// Exhaustive 65,536-state GPU verification for GF2 (both constant and LDS paths)
+__global__ void k_gf2_all_states(unsigned short* out_const, unsigned short* out_lds) {
+    __shared__ uint16_t sl[EXL3I_GF2_LDS_BYTES > 0 ? EXL3I_GF2_LDS_BYTES / 2 : 1];
+    if constexpr (EXL3I_GF2_LDS_BYTES > 0) {
+        exl3i_gf2_lds_load(sl, (int)threadIdx.x, (int)blockDim.x);
+        lds_barrier();
+    }
+    const unsigned s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s < 65536u) {
+        out_const[s] = (unsigned short)exl3i_gf2_val_u16<false>(s, nullptr);
+        out_lds[s] = (unsigned short)exl3i_gf2_val_u16<(EXL3I_GF2_LDS_BYTES > 0)>(s, sl);
+    }
 }
 
 // mad: madh's eight hashes, each as bytesum - 126 (the GEMV's q), at the same positions
@@ -81,7 +102,8 @@ __global__ void k_madh(const unsigned* words, int m, unsigned short* out) {
             (unsigned short)(__builtin_amdgcn_sudot4(false, (int)hh[e], false, 0x01010101, 0, false) - 126);
 }
 
-template <class R> struct k_dec_t { static const void* f() { return (const void*)k_dec<R>; } };
+template <class R> struct k_dec_t { static const void* f() { return (const void*)k_dec<R, false>; } };
+template <class R> struct k_dec_lds_t { static const void* f() { return (const void*)k_dec<R, true>; } };
 template <class R> struct k_madh_t { static const void* f() { return (const void*)k_madh<R>; } };
 template <int CB, template <class> class KF>
 static const void* dec_fn(int m) {   // the launcher's choice (exl3i_nt.hip.h exl3i_launch_cb)
@@ -101,35 +123,65 @@ static const void* dec_fn(int m) {   // the launcher's choice (exl3i_nt.hip.h ex
 }
 
 static void test_decode() {
+    // 0. Exhaustive 65,536-state GF2 GPU bit-exactness check (both constant and LDS paths)
+    {
+        unsigned short *dc = nullptr, *dl = nullptr;
+        HIPCHECK(hipMalloc(&dc, 65536 * 2));
+        HIPCHECK(hipMalloc(&dl, 65536 * 2));
+        hipLaunchKernelGGL(k_gf2_all_states, dim3(256), dim3(256), 0, 0, dc, dl);
+        std::vector<uint16_t> hc(65536), hl(65536);
+        HIPCHECK(hipMemcpy(hc.data(), dc, 65536 * 2, hipMemcpyDeviceToHost));
+        HIPCHECK(hipMemcpy(hl.data(), dl, 65536 * 2, hipMemcpyDeviceToHost));
+        dfree(dc); dfree(dl);
+        long bc = 0, bl = 0;
+        for (int s = 0; s < 65536; ++s) {
+            const uint16_t want = exl3i_codebook_value((uint32_t)s, EXL3I_CB_GF2);
+            bc += hc[s] != want;
+            bl += hl[s] != want;
+        }
+        if (bc || bl) {
+            char msg[128];
+            std::snprintf(msg, sizeof msg, "A gf2 65536 states: const %ld differ, lds %ld differ", bc, bl);
+            fail(msg);
+        }
+        std::printf("A0 gf2 65536 states (GPU): const %ld differ, lds %ld differ\n", bc, bl);
+    }
+
     const int T = 128;
     unsigned* dw; unsigned short* dout;
     HIPCHECK(hipMalloc(&dw, (size_t)T * 64 * 4));
     HIPCHECK(hipMalloc(&dout, (size_t)T * 256 * 2));
-    long bad = 0, n = 0, badq = 0;
-    for (int form = 0; form < 2; ++form)   // 0: the decode (fp16 values); 1: mad's madh (the masked-hash form)
+    long bad = 0, n = 0, badq = 0, bad_gf2 = 0, n_gf2 = 0;
+    for (int form = 0; form < 4; ++form)   // 0: mad fp16; 1: mad madh; 2: gf2 const; 3: gf2 lds
         for (int m = 2; m <= 128; m += 2) {
             const int W = m / 2;
+            const int cb = form >= 2 ? EXL3I_CB_GF2 : EXL3I_CB_MAD;
             std::vector<uint32_t> h((size_t)T * W);
             for (auto& x : h) x = rnd() ^ (rnd() << 16);
             HIPCHECK(hipMemcpy(dw, h.data(), h.size() * 4, hipMemcpyHostToDevice));
             void* args[] = { &dw, (void*)&m, &dout };
-            const void* fn = form ? dec_fn<EXL3I_DEV_CB_MAD, k_madh_t>(m) : dec_fn<EXL3I_DEV_CB_MAD, k_dec_t>(m);
+            const void* fn = form == 0 ? dec_fn<EXL3I_DEV_CB_MAD, k_dec_t>(m)
+                           : form == 1 ? dec_fn<EXL3I_DEV_CB_MAD, k_madh_t>(m)
+                           : form == 2 ? dec_fn<EXL3I_DEV_CB_GF2, k_dec_t>(m)
+                                       : dec_fn<EXL3I_DEV_CB_GF2, k_dec_lds_t>(m);
             HIPCHECK(hipLaunchKernel(fn, dim3(T), dim3(32), args, 0, 0));
             std::vector<uint16_t> o((size_t)T * 256);
             HIPCHECK(hipMemcpy(o.data(), dout, o.size() * 2, hipMemcpyDeviceToHost));
             long b = 0;
             for (int t = 0; t < T; ++t) {
                 uint16_t va[256];
-                exl3i_decode_tile(&h[(size_t)t * W], m, EXL3I_CB_MAD, va, nullptr);
+                exl3i_decode_tile(&h[(size_t)t * W], m, cb, va, nullptr);
                 for (int p = 0; p < 256; ++p)
-                    b += form ? (int)(int16_t)o[(size_t)t * 256 + p] != exl3i_a8_wq(h2f(va[p])) : o[(size_t)t * 256 + p] != va[p];
+                    b += (form == 1) ? (int)(int16_t)o[(size_t)t * 256 + p] != exl3i_a8_wq(h2f(va[p])) : o[(size_t)t * 256 + p] != va[p];
             }
             if (b) { char s[96]; std::snprintf(s, sizeof s, "A decode m %d form %d: %ld values differ", m, form, b); fail(s); }
-            (form ? badq : bad) += b; n += form ? 0 : (long)T * 256;
+            if (form == 0) { bad += b; n += (long)T * 256; }
+            else if (form == 1) { badq += b; }
+            else { bad_gf2 += b; n_gf2 += (long)T * 256; }
         }
     dfree(dw); dfree(dout);
-    std::printf("A decode: %ld values over 64 rates x mad, %ld differ; mad's madh: %ld of %ld grid indices differ\n", n, bad,
-                badq, 64L * T * 256);
+    std::printf("A decode: %ld values over 64 rates x mad (%ld differ), %ld over 64 rates x gf2 const+lds (%ld differ); madh %ld/%ld differ\n",
+                n, bad, n_gf2, bad_gf2, badq, 64L * T * 256);
 }
 
 // ============================================================================= the row through its ABI
@@ -373,7 +425,7 @@ static bool gemm_case(int m, int cb, int N, int K, bool stacked, const Run& r, s
 static void test_rates() {
     int n = 0, bad = 0;
     double worst = 0, dq_worst = 0;
-    for (int cb : { EXL3I_CB_MAD })
+    for (int cb : { EXL3I_CB_MAD, EXL3I_CB_GF2 })
         for (int m = 2; m <= 128; m += 2) {
             const uint64_t seed = RNG;
             std::vector<char> y1, y17;
@@ -398,7 +450,7 @@ static void test_rates() {
             n += 2; bad += !a + !b + !same;
             worst = std::max(worst, std::max(r1, r17));
         }
-    std::printf("B every rate: %d GEMMs (64 rates x mad x M 1, 17), %d failed, worst rel rms err %.3g; MT 1 = MT 4 row bytes "
+    std::printf("B every rate: %d GEMMs (64 rates x mad+gf2 x M 1, 17), %d failed, worst rel rms err %.3g; MT 1 = MT 4 row bytes "
                 "(else within %.3g of max |y|: the decode form's DOT / DQ)\n", n, bad, worst, dq_worst);
 }
 
@@ -408,43 +460,45 @@ static void test_shapes() {
     const int Ms[] = { 1, 15, 16, 17, 511, 512, 513, 952 };
     const uint32_t ydts[] = { RAD_BF16, RAD_F16, RAD_F32 };
     int n = 0, bad = 0, i = 0;
-    for (int m : rates)
-        for (int j = 0; j < 3; ++j, ++i) {
-            const int M = Ms[i % 8];
-            const Run r{M, (i % 2) ? RAD_BF16 : RAD_F16, ydts[i % 3], (i % 4 == 1) ? 64 : 0, false};
-            const bool stacked = j == 1;
-            const int N = j == 2 ? 384 : 512, K = j == 0 ? 1024 : 256;
-            bad += !gemm_case(m, EXL3I_CB_MAD, N, K, stacked, r);
-            ++n;
-        }
+    for (int cb : { EXL3I_CB_MAD, EXL3I_CB_GF2 })
+        for (int m : rates)
+            for (int j = 0; j < 3; ++j, ++i) {
+                const int M = Ms[i % 8];
+                const Run r{M, (i % 2) ? RAD_BF16 : RAD_F16, ydts[i % 3], (i % 4 == 1) ? 64 : 0, false};
+                const bool stacked = j == 1;
+                const int N = j == 2 ? 384 : 512, K = j == 0 ? 1024 : 256;
+                bad += !gemm_case(m, cb, N, K, stacked, r);
+                ++n;
+            }
     // GDN ssm_out: [T, 48, 128] read as [T, 6144]; and a padded 3-D pitch
-    for (int m : { 40, 64, 100 }) {
-        bad += !gemm_case(m, EXL3I_CB_MAD, 256, 6144, false, Run{33, RAD_BF16, RAD_BF16, 0, true});
-        bad += !gemm_case(m, EXL3I_CB_MAD, 256, 6144, false, Run{600, RAD_BF16, RAD_BF16, 0, true});
-        n += 2;
-    }
-    std::printf("C shapes and dtypes: %d GEMMs (M 1..952 across the T2 threshold, y bf16 / f16 / f32, a f16 / bf16, "
+    for (int cb : { EXL3I_CB_MAD, EXL3I_CB_GF2 })
+        for (int m : { 40, 64, 100 }) {
+            bad += !gemm_case(m, cb, 256, 6144, false, Run{33, RAD_BF16, RAD_BF16, 0, true});
+            bad += !gemm_case(m, cb, 256, 6144, false, Run{600, RAD_BF16, RAD_BF16, 0, true});
+            n += 2;
+        }
+    std::printf("C shapes and dtypes: %d GEMMs (mad+gf2, M 1..952 across the T2 threshold, y bf16 / f16 / f32, a f16 / bf16, "
                 "padded pitch, stacked, GDN 3-D), %d failed\n", n, bad);
 }
 
 // ============================================================================= D: T2 and nt_pass byte-identical
 static void test_t2() {
     int n = 0, bad = 0;
-    for (int m : { 8, 36, 40, 64, 100, 128 })
-        for (int cb : { EXL3I_CB_MAD }) {
+    for (int m : { 8, 36, 40, 50, 64, 80, 100, 128 })
+        for (int cb : { EXL3I_CB_MAD, EXL3I_CB_GF2 }) {
             const uint64_t seed = RNG;
             std::vector<char> ya, yb;
             test_pin(EXL3I_PIN_T2_OFF, 0);
-            const bool a = gemm_case(m, cb, 512, 512, cb == EXL3I_CB_MAD, Run{600, RAD_F16, RAD_BF16, 0, false}, &ya);
+            const bool a = gemm_case(m, cb, 512, 512, true, Run{600, RAD_F16, RAD_BF16, 0, false}, &ya);
             RNG = seed;
             test_pin(EXL3I_PIN_T2_OFF, 1);
-            const bool b = gemm_case(m, cb, 512, 512, cb == EXL3I_CB_MAD, Run{600, RAD_F16, RAD_BF16, 0, false}, &yb);
+            const bool b = gemm_case(m, cb, 512, 512, true, Run{600, RAD_F16, RAD_BF16, 0, false}, &yb);
             test_pin(EXL3I_PIN_T2_OFF, 0);
             const bool same = a && b && ya == yb;
             if (!same) fail("D m " + std::to_string(m) + " cb " + std::to_string(cb) + ": T2 and nt_pass differ");
             bad += !same; ++n;
         }
-    std::printf("D T2 vs nt_pass at M 600: %d pairs, %d not byte-identical\n", n, bad);
+    std::printf("D T2 vs nt_pass at M 600: %d pairs (mad+gf2), %d not byte-identical\n", n, bad);
 }
 
 // ============================================================================= G: TP slices

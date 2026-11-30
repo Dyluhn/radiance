@@ -214,8 +214,78 @@ Source* Source::open(const std::string& dir, std::string* why) {
     auto s = std::make_unique<Source>();
     s->dir_ = dir;
     std::string text;
+    const std::string cfg_path = dir + "/config.json";
+    const std::string manifest_path = dir + "/manifest.json";
+    const std::string body_path = dir + "/body.json";
+    if (!exists(cfg_path) && (exists(manifest_path) || exists(body_path))) {
+        /* Per-tensor body directory (T68 manifest.json or T65 body.json): each part <key> lives in
+         * <key>.safetensors with bare tensor names ("trellis", "suh", "svh"). */
+        const std::string mp = exists(manifest_path) ? manifest_path : body_path;
+        Json mf;
+        if (!read_file(mp, &text, why) || !parse_json(text.data(), text.data() + text.size(), &mf, why) ||
+            mf.kind != Json::Obj) {
+            if (why) *why = "src=" + dir + ": " + mp + ": " + *why;
+            return nullptr;
+        }
+        const Json* parts = mf.get("parts");
+        if (!parts || parts->kind != Json::Obj || parts->obj.empty()) {
+            if (why) *why = mp + " has no parts object";
+            return nullptr;
+        }
+        s->is_body_ = true;
+        int64_t nl = -1;
+        if (as_int(mf.get("n_layers"), &nl) && nl >= 1) s->n_layers_ = nl;
+        const Json* cb = mf.get("codebook");
+        const Json* bcfg = mf.get("config");
+        if (!cb && bcfg) cb = bcfg->get("codebook");
+        if (cb && cb->kind == Json::Str) s->body_codebook_ = cb->str;
+        const Json* abcb = bcfg ? bcfg->get("ab_codebook") : nullptr;
+        if (abcb && abcb->kind == Json::Str) s->body_ab_codebook_ = abcb->str;
+        const Json* cbh = mf.get("cb_header");
+        if (cbh && cbh->kind == Json::Str && cbh->str.find('/') == std::string::npos)
+            s->body_cb_header_ = dir + "/" + cbh->str;
+        else if (exists(dir + "/cb_gf2.bin"))
+            s->body_cb_header_ = dir + "/cb_gf2.bin";
+        else if (exists(dir + "/codebook.bin"))
+            s->body_cb_header_ = dir + "/codebook.bin";
+        if (s->body_codebook_.empty() && exists(dir + "/cb_gf2.bin")) s->body_codebook_ = "gf2";
+
+        int64_t max_layer = -1;
+        for (const auto& kv : parts->obj) {
+            const std::string& key = kv.first;
+            std::string fname = key + ".safetensors";
+            if (kv.second.kind == Json::Obj) {
+                const Json* jf = kv.second.get("file");
+                if (jf && jf->kind == Json::Str) fname = jf->str;
+            }
+            if (fname.find('/') != std::string::npos) {
+                if (why) *why = mp + ": parts['" + key + "'].file is not a file in the directory";
+                return nullptr;
+            }
+            const std::string path = dir + "/" + fname;
+            s->where_[key + ".trellis"] = { path, "trellis" };
+            s->where_[key + ".suh"] = { path, "suh" };
+            s->where_[key + ".svh"] = { path, "svh" };
+            const char* pre = "model.language_model.layers.";
+            const size_t plen = std::strlen(pre);
+            if (key.compare(0, plen, pre) == 0) {
+                char* endp = nullptr;
+                const long long L = std::strtoll(key.c_str() + plen, &endp, 10);
+                if (endp && *endp == '.' && L > max_layer) max_layer = (int64_t)L;
+            }
+        }
+        if (s->n_layers_ < 1 && max_layer >= 0) s->n_layers_ = max_layer + 1;
+        if (s->n_layers_ < 1) {
+            if (why) *why = mp + ": cannot determine n_layers from manifest or part keys";
+            return nullptr;
+        }
+        Source* raw = s.get();
+        opened[dir] = std::move(s);
+        return raw;
+    }
+
     Json cfg;
-    if (!read_file(dir + "/config.json", &text, why) ||
+    if (!read_file(cfg_path, &text, why) ||
         !parse_json(text.data(), text.data() + text.size(), &cfg, why)) {
         if (why) *why = "src=" + dir + ": config.json: " + *why;
         return nullptr;
@@ -254,13 +324,13 @@ Source* Source::open(const std::string& dir, std::string* why) {
                            "'] is not a file in the directory";
                 return nullptr;
             }
-            s->where_[kv.first] = dir + "/" + kv.second.str;
+            s->where_[kv.first] = { dir + "/" + kv.second.str, kv.first };
         }
     } else if (exists(dir + "/model.safetensors")) {
         std::lock_guard<std::mutex> sl(s->mu_);
         if (!s->load_shard(dir + "/model.safetensors", why)) return nullptr;
         for (const auto& kv : s->shards_[dir + "/model.safetensors"])
-            s->where_[kv.first] = kv.second.file;
+            s->where_[kv.first] = { kv.second.file, kv.first };
     } else {
         if (why)
             *why = "src=" + dir + " has neither model.safetensors.index.json nor model.safetensors";
@@ -341,12 +411,13 @@ int Source::find(const std::string& name, Tensor* out, std::string* why) {
     std::lock_guard<std::mutex> lk(mu_);
     auto w = where_.find(name);
     if (w == where_.end()) return 0;
-    if (!load_shard(w->second, why)) return -1;
-    auto& tensors = shards_[w->second];
-    auto t = tensors.find(name);
+    if (!load_shard(w->second.file, why)) return -1;
+    auto& tensors = shards_[w->second.file];
+    auto t = tensors.find(w->second.key);
     if (t == tensors.end()) {
+        if (is_body_) return 0;
         if (why)
-            *why = "the index puts '" + name + "' in " + w->second +
+            *why = "the index puts '" + name + "' in " + w->second.file +
                    ", whose header does not have it";
         return -1;
     }

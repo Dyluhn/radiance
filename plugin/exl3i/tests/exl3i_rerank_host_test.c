@@ -153,6 +153,10 @@ int main(void) {
     run(512, 256, "2.5", "mad", 1, 2, 32, 0);
     run(1024, 256, "0.5", "mad", 1, 2, 8, 0);
     run(2048, 256, "6.5", "mad", 1, 2, 64, 0);
+    run(1024, 512, "4.125", "gf2", 1, 3, 32, 0);
+    run(1024, 512, "3.125", "gf2", 0, 2, 32, 0);
+    run(1024, 256, "5", "gf2", 1, 2, 16, 1);
+    run(1024, 256, "2.25", "gf2", 0, 2, 16, 0);
     printf("%s (%d failures)\n", FAILS ? "EXL3I_RERANK_HOST FAIL" : "EXL3I_RERANK_HOST PASS", FAILS);
     return FAILS ? 1 : 0;
 }

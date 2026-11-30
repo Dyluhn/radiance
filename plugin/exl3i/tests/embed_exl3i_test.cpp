@@ -263,8 +263,8 @@ void refusals() {
 }  // namespace
 
 int main() {
-    const int cbs[1] = { EXL3I_CB_MAD };
-    const int ms[] = { 2, 8, 32, 36, 40, 64, 72, 104, 112, 128 };   /* K 0.125 0.5 2 2.25 2.5 4 4.5 6.5 7 8 */
+    const int cbs[2] = { EXL3I_CB_MAD, EXL3I_CB_GF2 };
+    const int ms[] = { 2, 8, 32, 36, 40, 50, 64, 72, 104, 112, 128 };   /* K 0.125 0.5 2 2.25 2.5 3.125 4 4.5 6.5 7 8 */
     unsigned seed = 1;
     for (int m : ms)
         for (int cb : cbs)

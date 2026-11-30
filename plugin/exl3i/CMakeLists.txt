@@ -163,7 +163,7 @@ if(EXL3I_HIP)
   endif()
   rad_add_plugin(exl3i kernels
     SOURCES rows.c nt.c rerank.c pin.c moe.c moe_ref.c embed_exl3i.cpp embed_tq.cpp ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
-    HIP_SOURCES exl3i_nt_mad.hip exl3i_moe_mad.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
+    HIP_SOURCES exl3i_nt_mad.hip exl3i_nt_gf2.hip exl3i_moe_mad.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
                 exl3i_rerank.hip embed_exl3i.hip embed_tq.hip
     INCLUDES ${EXL3I_INCLUDES}
     GPU_TARGETS ${EXL3I_TARGETS})

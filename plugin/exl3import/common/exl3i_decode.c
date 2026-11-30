@@ -1,11 +1,52 @@
 /* exl3i_decode.c -- the "exl3i" oracle (exl3i_decode.h). Plain C99; build with -ffp-contract=off. */
 #include "exl3i_decode.h"
+#include "exl3i_gf2.h"
 #include "exl3_decode.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static const uint16_t k_gf2_masks[EXL3I_GF2_NB] = EXL3I_GF2_MASKS_INIT;
+static const uint16_t k_gf2_pos[2048] = EXL3I_GF2_POS_INIT;
+
+static uint32_t popcnt16(uint32_t x) {
+    uint32_t c = 0;
+    x &= 0xFFFFu;
+    while (x) {
+        c += x & 1u;
+        x >>= 1;
+    }
+    return c;
+}
+
+uint32_t exl3i_gf2_index(uint32_t state) {
+    const uint32_t s = state & 0xFFFFu;
+    uint32_t r = 0;
+    int j;
+    for (j = 0; j < EXL3I_GF2_NB; ++j) {
+        const uint32_t bit = ((s >> j) ^ popcnt16((s >> (j + 1)) & (uint32_t)k_gf2_masks[j])) & 1u;
+        r |= bit << (EXL3I_GF2_NB - 1 - j);
+    }
+    return r;
+}
+
+int exl3i_gf2_header_ok(const void* buf, size_t n) {
+    const uint8_t* p = (const uint8_t*)buf;
+    size_t i;
+    if (!buf || n != EXL3I_GF2_HEADER_BYTES) return 0;
+    for (i = 0; i < EXL3I_GF2_NB; ++i) {
+        const uint16_t v = (uint16_t)p[2 * i] | ((uint16_t)p[2 * i + 1] << 8);
+        if (v != k_gf2_masks[i]) return 0;
+    }
+    p += 2 * EXL3I_GF2_NB;
+    for (i = 0; i < 2048; ++i) {
+        const uint16_t v = (uint16_t)p[2 * i] | ((uint16_t)p[2 * i + 1] << 8);
+        if (v != k_gf2_pos[i]) return 0;
+    }
+    return 1;
+}
 
 int exl3i_mask(int n) {
     int m = 0, i;
@@ -27,10 +68,15 @@ int exl3i_codebook_q(uint32_t state, int cb) {
 
 uint16_t exl3i_codebook_value(uint32_t state, int cb) {
     /* mad: fp16(q 4 K_INV): q 4 K_INV is exact in f32, one rounding (exl3hashm's __float2half_rn) */
-    float s4;
-    if (cb != EXL3I_CB_MAD) return 0;
-    s4 = 4.0f * exl3_half_to_float(0x1EEE);
-    return exl3_half_from_double((double)((float)exl3i_codebook_q(state, cb) * s4));
+    if (cb == EXL3I_CB_MAD) {
+        const float s4 = 4.0f * exl3_half_to_float(0x1EEE);
+        return exl3_half_from_double((double)((float)exl3i_codebook_q(state, cb) * s4));
+    }
+    if (cb == EXL3I_CB_GF2) {
+        const uint32_t idx12 = exl3i_gf2_index(state);
+        return idx12 >= 2048u ? k_gf2_pos[idx12 - 2048u] : (uint16_t)(k_gf2_pos[2047u - idx12] | 0x8000u);
+    }
+    return 0;
 }
 
 int exl3i_decode_tile(const uint32_t* words, int m, int cb, uint16_t values[256], uint16_t* states) {

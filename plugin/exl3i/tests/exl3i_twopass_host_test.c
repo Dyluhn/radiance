@@ -25,6 +25,7 @@
 #include "exl3i_a8_dev.h"
 #include "exl3i_pin.h"
 #include "exl3i_decode.h"
+#include "exl3i_gf2.h"
 #include "exl3_decode.h"
 #include "exl3i_twopass_ref.h"
 
@@ -49,8 +50,9 @@ static float h2f(uint16_t h) { return exl3_half_to_float(h); }
 static int n_nt[4], n_actq, n_wdec, n_gemm, n_mad;
 static Exl3iGemm last_nt, last_mad;
 static Exl3iA8Args last_actq, wdec_log[64], gemm_log[64];
-static void reset_calls(void) { n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = 0; }
+static void reset_calls(void) { n_nt[0] = n_nt[1] = n_nt[2] = n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = 0; }
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; last_nt = *a; return RAD_OK; }
+int exl3i_launch_nt_gf2(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[1]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_mad_gemv(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; last_mad = *a; return RAD_OK; }
 /* the routed-expert rows' (rows.c lists them; moe.c is compiled in): not exercised here (tests/test_moe.hip) */
 struct Exl3iMoe;
@@ -110,7 +112,7 @@ static void test_codebook(void) {
         if (q < -127 || q > 127 || exl3i_a8_wq(h2f(v)) != q || h2f(exl3_half_from_double((double)((float)q * ws))) != h2f(v)) ++bad;
     }
     check(bad == 0, "A: mad values on the int8 grid");
-    check(exl3i_codebook_value(0u, 1) == 0, "A: a codebook other than mad has no value");
+    check(exl3i_codebook_value(0u, 99) == 0, "A: an unknown codebook has no value");
     printf("A codebook: 65536 mad states on the grid, %d off\n", bad);
 }
 
@@ -1011,6 +1013,58 @@ static void test_row_flags(void) {
     printf("N row flags: %d checks\n", CHECKS - n0);
 }
 
+/* ================================================================ O: gf2 (T57b) */
+static void test_gf2(void) {
+    static const uint16_t k_masks[EXL3I_GF2_NB] = EXL3I_GF2_MASKS_INIT;
+    static const uint16_t k_pos[2048] = EXL3I_GF2_POS_INIT;
+    static const uint16_t k_thi[256] = EXL3I_GF2_T_HI_INIT;
+    static const uint16_t k_tlo[256] = EXL3I_GF2_T_LO_INIT;
+    static const uint16_t k_lut[4096] = EXL3I_GF2_LUT4096_INIT;
+    const RadKernelInfo* rf = row_named("exl3i_gemm_nt");
+    const RadKernelInfo* ra = row_named("exl3i_gemm_nt_a8");
+    const int n0 = CHECKS;
+    int s, bi = 0, bv = 0, bl = 0, rc;
+    uint8_t hdr[EXL3I_GF2_HEADER_BYTES];
+    Ops o;
+    RadEncoding e;
+    int cb = -1, mm = 0;
+    check(exl3i_codebook_from_name("gf2") == EXL3I_CB_GF2 && !strcmp(exl3i_codebook_name(EXL3I_CB_GF2), "gf2"),
+          "O: the name gf2");
+    for (s = 0; s < 65536; ++s) {
+        const uint32_t idx = exl3i_gf2_index((uint32_t)s);
+        const uint32_t idx_tab = (uint32_t)k_thi[(s >> 8) & 0xFF] ^ (uint32_t)k_tlo[s & 0xFF];
+        const uint16_t v = exl3i_codebook_value((uint32_t)s, EXL3I_CB_GF2);
+        const uint16_t want = idx >= 2048u ? k_pos[idx - 2048u] : (uint16_t)(k_pos[2047u - idx] | 0x8000u);
+        bi += idx != idx_tab || idx >= 4096u;
+        bv += v != want;
+        bl += v != k_lut[idx_tab];
+    }
+    check(bi == 0 && bv == 0 && bl == 0, "O: gf2 2-byte split, odd-symmetric POS, and LUT4096 match oracle across all 65536 states");
+    for (s = 0; s < EXL3I_GF2_NB; ++s) { hdr[2 * s] = (uint8_t)(k_masks[s] & 0xFF); hdr[2 * s + 1] = (uint8_t)(k_masks[s] >> 8); }
+    for (s = 0; s < 2048; ++s) { hdr[24 + 2 * s] = (uint8_t)(k_pos[s] & 0xFF); hdr[24 + 2 * s + 1] = (uint8_t)(k_pos[s] >> 8); }
+    check(exl3i_gf2_header_ok(hdr, sizeof hdr) == 1, "O: gf2 valid 4120-byte header accepted");
+    hdr[100] ^= 1u;
+    check(exl3i_gf2_header_ok(hdr, sizeof hdr) == 0, "O: gf2 corrupted header refused");
+    check(exl3i_encoding_make(50, EXL3I_CB_GF2, 1, 34816, 5120, &e) == RAD_OK && !strcmp(e.transform, "gf2/h128/k3.125") &&
+          exl3i_encoding_read(&e, &mm, &cb, 0, 0, 0) == RAD_OK && cb == EXL3I_CB_GF2 && mm == 50,
+          "O: gf2 encoding make / read");
+    check(exl3i_encoding_make_r16(80, EXL3I_CB_GF2, 0, 248320, 5120, &e) == RAD_OK && !strcmp(e.transform, "gf2/h128/k5/r16"),
+          "O: gf2 R16 encoding");
+    check(row_takes(rf, "gf2", "f16") == 1 && row_takes(ra, "gf2", "a8g128") == 0,
+          "O: gf2 takes f16 row and is refused by A8 row");
+    rc = run(rf, 16, 1, 5120, 5120, "3.125", 50, "gf2", "f16", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_nt[1] == 1 && n_nt[3] == 0 && last_nt.cb == EXL3I_CB_GF2 && last_nt.m == 50,
+          "O: gf2 f16 dispatches to exl3i_launch_nt_gf2");
+    free_ops(&o);
+    rc = run(ra, 16, 1, 5120, 5120, "3.125", 50, "gf2", "a8g128", 0, RAD_BF16, -1, &o);
+    check(rc == (int)RAD_E_SCRATCH - 1000, "O: gf2 with a8g128 refused by scratch hook");
+    free_ops(&o);
+    rc = run(ra, 16, 1, 5120, 5120, "3.125", 50, "gf2", "a8g128", 0, RAD_BF16, 1 << 20, &o);
+    check(rc == RAD_E_UNSUPPORTED, "O: gf2 with a8g128 refused by nt.c launch");
+    free_ops(&o);
+    printf("O gf2: %d checks (65536 states: idx %d / val %d / lut %d differ)\n", CHECKS - n0, bi, bv, bl);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -1022,6 +1076,7 @@ int main(void) {
     test_aq();
     test_refusals();
     test_mad();
+    test_gf2();
     test_row_flags();
     if (CHECKS == 0) { printf("EXL3I TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("EXL3I TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
