@@ -54,10 +54,12 @@ int quantise_weight(const RadQuantizerInfo& q, const RadParam* params, int n_par
     std::vector<float> f, ref;
     for (int64_t r0 = 0; r0 < R; r0 += blk) {
         const int64_t n = std::min(blk, R - r0);
-        f.resize((size_t)(n * C));
-        std::string w1;
-        if (io.read(r0, n, f.data(), &w1) != RAD_OK) return refuse(RAD_E_FORMAT, w1);
-        if (io.band) ref = f;                      /* a quantiser may rotate its input in place */
+        if (io.read) {
+            f.resize((size_t)(n * C));
+            std::string w1;
+            if (io.read(r0, n, f.data(), &w1) != RAD_OK) return refuse(RAD_E_FORMAT, w1);
+            if (io.band) ref = f;                  /* a quantiser may rotate its input in place */
+        }
         std::vector<void*> ptr((size_t)np);
         for (int k = 0; k < np; ++k) {
             if (!pband[(size_t)k]) { ptr[(size_t)k] = whole[(size_t)k].data(); continue; }
@@ -65,7 +67,7 @@ int quantise_weight(const RadQuantizerInfo& q, const RadParam* params, int n_par
             band[(size_t)k].assign((size_t)(rows_k * prow_bytes[(size_t)k]), 0);
             ptr[(size_t)k] = band[(size_t)k].data();
         }
-        const int st = q.quantize(params, n_params, &qw, f.data(), r0, n, ptr.data());
+        const int st = q.quantize(params, n_params, &qw, io.read ? f.data() : nullptr, r0, n, ptr.data());
         if (st != RAD_OK)
             return refuse(st, fmt("%s could not quantise rows [%lld, %lld): %s", q.name,
                                   (long long)r0, (long long)(r0 + n), rad_strerror(st)));

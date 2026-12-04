@@ -137,7 +137,7 @@ struct RateInt {
     }
   }
   // Q: mad's unscaled indices (exl3i_fin16q; the decode form's DQ), else the codebook's fp16 values.
-  template <bool Q = false, bool USE_LDS = false>
+  template <bool Q = false, bool USE_LDS = false, int GF2_MODE = (EXL3I_GF2_VPERM != 0 ? 1 : 0)>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW], const uint16_t* gf2_lds = nullptr) const {
     static_assert(!Q || CB == EXL3I_DEV_CB_MAD, "DQ is mad's");
     // element order of the fragment: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
@@ -146,11 +146,7 @@ struct RateInt {
       unsigned st0[4], st1[4];
       exl3i_extract_run<BITS, NW>(w[0], shift[0], st0);
       exl3i_extract_run<BITS, NW>(w[1], shift[1], st1);
-      const unsigned p0 = __builtin_amdgcn_perm(st0[1], st0[0], 0x05040100u);
-      const unsigned p1 = __builtin_amdgcn_perm(st0[3], st0[2], 0x05040100u);
-      const unsigned p2 = __builtin_amdgcn_perm(st1[1], st1[0], 0x05040100u);
-      const unsigned p3 = __builtin_amdgcn_perm(st1[3], st1[2], 0x05040100u);
-      exl3i_gf2_tile8<USE_LDS>(p0, p1, p2, p3, gf2_lds, x.u);
+      exl3i_gf2_tile8_st<USE_LDS, GF2_MODE>(st0, st1, gf2_lds, x.u);
     } else {
 #pragma unroll
       for (int r = 0; r < 2; r++) {
@@ -278,15 +274,34 @@ struct RateFrac {
     }
   }
   // element order of the fragment: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
-  template <bool Q = false, bool USE_LDS = false>
+  template <bool Q = false, bool USE_LDS = false, int GF2_MODE = (EXL3I_GF2_VPERM != 0 ? 1 : 0)>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW], const uint16_t* gf2_lds = nullptr) const {
     static_assert(!Q || CB == EXL3I_DEV_CB_MAD, "DQ is mad's");
     union { unsigned u[4]; v8h f; } x;
     if constexpr (CB == EXL3I_DEV_CB_GF2) {
-      unsigned p0, p1, p2, p3;
-      pairs(w[0], 0, p0, p1);
-      pairs(w[1], 1, p2, p3);
-      exl3i_gf2_tile8<USE_LDS>(p0, p1, p2, p3, gf2_lds, x.u);
+      if constexpr (MODE != 1) {
+        // Direct 8-state extraction skipping 4 v_perm + 4 shift/mask pack-unpack instructions per tile.
+        unsigned st[2][4];
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+          const unsigned lo = __builtin_amdgcn_alignbit(w[r][NW - 2], w[r][NW - 1], shift[r]);
+          if constexpr (MODE == 2) {
+            const unsigned hi = __builtin_amdgcn_alignbit(w[r][0], w[r][1], shift[r]);
+#pragma unroll
+            for (int i = 0; i < 3; i++) st[r][i] = __builtin_amdgcn_alignbit(hi, lo, off[r][i]);
+          } else {
+#pragma unroll
+            for (int i = 0; i < 3; i++) st[r][i] = lo >> off[r][i];
+          }
+          st[r][3] = lo;
+        }
+        exl3i_gf2_tile8_st<USE_LDS, GF2_MODE>(st[0], st[1], gf2_lds, x.u);
+      } else {
+        unsigned p0, p1, p2, p3;
+        pairs(w[0], 0, p0, p1);
+        pairs(w[1], 1, p2, p3);
+        exl3i_gf2_tile8<USE_LDS, GF2_MODE>(p0, p1, p2, p3, gf2_lds, x.u);
+      }
     } else {
 #pragma unroll
       for (int r = 0; r < 2; r++) {

@@ -390,6 +390,7 @@ struct ArPieces {
  * bound: `rows` wherever ar_exact_write_takes (at four ranks `rows6` is always 0). The block and
  * the write ask this with the same T and bounds, so they agree. */
 inline bool gather_taken(const Geom& g, int64_t T, int64_t rows, int64_t rows6) {
+    if (g.world == 1) return rows > 0 && T <= rows;
     const int64_t r = ar_exact_write_takes(g, T) ? rows : rows6;
     return r > 0 && T <= r;
 }

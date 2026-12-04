@@ -14,18 +14,22 @@
 extern "C" {
 #endif
 
-/* the host reference (moe_ref.c): op = EXL3I_MOE_GATE_UP / _DOWN; tables in the container's form */
+/* the host reference (moe_ref.c): op = EXL3I_MOE_GATE_UP / _DOWN / _UP; tables in the container's form */
 int exl3i_moe_ref_launch(const RadArgs* a, int op);
 int exl3i_moe_ref_gate_up(const RadArgs* a, RadStream s);
 int exl3i_moe_ref_down(const RadArgs* a, RadStream s);
+int exl3i_moe_ref_up(const RadArgs* a, RadStream s);
 
 /* the device rows (moe.c) */
 int     exl3i_moe_gu_launch(const RadArgs* a, RadStream s);
 int     exl3i_moe_dn_launch(const RadArgs* a, RadStream s);
+int     exl3i_moe_up_launch(const RadArgs* a, RadStream s);
 int64_t exl3i_moe_gu_scratch(const RadArgs* a);
 int64_t exl3i_moe_dn_scratch(const RadArgs* a);
+int64_t exl3i_moe_up_scratch(const RadArgs* a);
 int     exl3i_moe_gu_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     exl3i_moe_dn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int     exl3i_moe_up_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 #define EXL3I_MOE_HOOKS(tag)                                                                                            \
     int exl3i_moe_##tag##_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,       \
                                  const RadTensor* planes, int n_planes, RadLayout* out);                               \
@@ -35,6 +39,7 @@ int     exl3i_moe_dn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* 
                                      const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes);
 EXL3I_MOE_HOOKS(gu)
 EXL3I_MOE_HOOKS(dn)
+EXL3I_MOE_HOOKS(up)
 #undef EXL3I_MOE_HOOKS
 
 #ifdef __cplusplus

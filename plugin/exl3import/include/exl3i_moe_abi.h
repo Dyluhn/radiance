@@ -74,9 +74,10 @@ extern "C" {
 
 #define EXL3I_OP_MOE_GU "moe_exl3_gate_up"
 #define EXL3I_OP_MOE_DN "moe_exl3_down"
-enum { EXL3I_MOE_GATE_UP = 0, EXL3I_MOE_DOWN = 1 };
+#define EXL3I_OP_MOE_UP "moe_exl3_up"
+enum { EXL3I_MOE_GATE_UP = 0, EXL3I_MOE_DOWN = 1, EXL3I_MOE_UP = 2 };
 
-/* the planes of a class's tables (gate_up reads all five, down record / suh / svh) */
+/* the planes of a class's tables (gate_up reads all five, up record/suh/svh/dn_suh, down record/suh/svh) */
 enum { EXL3I_MP_RECORD = 0, EXL3I_MP_SUH = 1, EXL3I_MP_SUH1 = 2, EXL3I_MP_SVH = 3, EXL3I_MP_DN_SUH = 4, EXL3I_MP_N = 5 };
 
 /* operand positions */
@@ -85,6 +86,9 @@ enum { EXL3I_GU_A = 0, EXL3I_GU_RECORD = 1, EXL3I_GU_SUH = 2, EXL3I_GU_SUH1 = 3,
        EXL3I_GU_SVH_ODD = 11, EXL3I_GU_DN_SUH_ODD = 12, EXL3I_GU_H = 13, EXL3I_GU_N_OPD = 14 };
 enum { EXL3I_DN_H = 0, EXL3I_DN_RECORD = 1, EXL3I_DN_SUH = 2, EXL3I_DN_SVH = 3, EXL3I_DN_SORTED = 4, EXL3I_DN_OFFSET = 5,
        EXL3I_DN_RECORD_ODD = 6, EXL3I_DN_SUH_ODD = 7, EXL3I_DN_SVH_ODD = 8, EXL3I_DN_Y = 9, EXL3I_DN_N_OPD = 10 };
+enum { EXL3I_UP_A = 0, EXL3I_UP_RECORD = 1, EXL3I_UP_SUH = 2, EXL3I_UP_SVH = 3, EXL3I_UP_DN_SUH = 4,
+       EXL3I_UP_SORTED = 5, EXL3I_UP_OFFSET = 6, EXL3I_UP_RECORD_ODD = 7, EXL3I_UP_SUH_ODD = 8, EXL3I_UP_SVH_ODD = 9,
+       EXL3I_UP_DN_SUH_ODD = 10, EXL3I_UP_H = 11, EXL3I_UP_N_OPD = 12 };
 
 typedef struct Exl3iMoePos {
     int x, sorted, offset, y, n_opd;
@@ -98,7 +102,10 @@ static inline const Exl3iMoePos* exl3i_moe_positions(int op) {
     static const Exl3iMoePos dn = { EXL3I_DN_H, EXL3I_DN_SORTED, EXL3I_DN_OFFSET, EXL3I_DN_Y, EXL3I_DN_N_OPD,
         { { EXL3I_DN_RECORD, EXL3I_DN_SUH, -1, EXL3I_DN_SVH, -1 },
           { EXL3I_DN_RECORD_ODD, EXL3I_DN_SUH_ODD, -1, EXL3I_DN_SVH_ODD, -1 } } };
-    return op == EXL3I_MOE_GATE_UP ? &gu : op == EXL3I_MOE_DOWN ? &dn : 0;
+    static const Exl3iMoePos up = { EXL3I_UP_A, EXL3I_UP_SORTED, EXL3I_UP_OFFSET, EXL3I_UP_H, EXL3I_UP_N_OPD,
+        { { EXL3I_UP_RECORD, EXL3I_UP_SUH, -1, EXL3I_UP_SVH, EXL3I_UP_DN_SUH },
+          { EXL3I_UP_RECORD_ODD, EXL3I_UP_SUH_ODD, -1, EXL3I_UP_SVH_ODD, EXL3I_UP_DN_SUH_ODD } } };
+    return op == EXL3I_MOE_GATE_UP ? &gu : op == EXL3I_MOE_DOWN ? &dn : op == EXL3I_MOE_UP ? &up : 0;
 }
 
 /* The plane (EXL3I_MP_*) and class of operand `operand` of op, or -1 when it is not a table. */
@@ -200,6 +207,46 @@ static inline const RadOpSchema* exl3i_moe_schema_at(int i) {
     return i >= 0 && i < 2 ? &s[i] : 0;
 }
 
+/* Non-gated routed-expert up projection (`moe_exl3_up`): separate schema so exl3i_moe_schema_count() stays 2
+ * and slot-for-slot identical with stock exl3/include/exl3_abi.h. */
+static inline const RadOpSchema* exl3i_moe_up_schema(void) {
+    static const RadParamSpec p_up[] = {
+        { "M",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "N",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "K",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "n_expert", RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "top_k",    RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "dtype",    RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "codebook", RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "N_odd",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "K_odd",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "h_rot",    RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "act",      RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
+    };
+    static const RadOperandSpec up_opd[EXL3I_UP_N_OPD] = {
+        { "a",             RAD_OPD_IN,   0 },
+        { "record",        RAD_OPD_WTAB, 0 },
+        { "suh",           RAD_OPD_WTAB, 0 },
+        { "svh",           RAD_OPD_WTAB, 0 },
+        { "dn_suh",        RAD_OPD_WTAB, 1 },
+        { "sorted_tok",    RAD_OPD_IN,   0 },
+        { "expert_offset", RAD_OPD_IN,   0 },
+        { "record_odd",    RAD_OPD_WTAB, 1 },
+        { "suh_odd",       RAD_OPD_WTAB, 1 },
+        { "svh_odd",       RAD_OPD_WTAB, 1 },
+        { "dn_suh_odd",    RAD_OPD_WTAB, 1 },
+        { "h",             RAD_OPD_OUT,  0 },
+    };
+    static const RadOpSchema s = {
+        EXL3I_OP_MOE_UP, p_up, (int)(sizeof p_up / sizeof p_up[0]), up_opd, EXL3I_UP_N_OPD,
+        "EXL3-V3 routed experts, non-gated up: per sorted row of expert e (token sorted_tok / top_k), "
+        "a x suh_e rotated, times the expert's unstacked exl3i weight (any rate), rotated back x svh_e, "
+        "act = relu2 (default: relu(x)^2) or none -> f16; with h_rot = 1 rotated again by down's suh (dn_suh). "
+        "Rows no expert owns and dropped slots are zero. include/exl3i_moe_abi.h."
+    };
+    return &s;
+}
+
 typedef struct Exl3iMoeGeom {
     int     op;                 /* EXL3I_MOE_GATE_UP / _DOWN */
     int64_t M, N, K;            /* the weight's [rows, cols] (gate_up: N = 2 W) */
@@ -223,9 +270,10 @@ static inline int exl3i_moe_geom_parse(int op, const RadParam* p, int n_p, Exl3i
     const char* cb = rad_param_gets(p, n_p, "codebook", 0);
     const double lm = rad_param_getf(p, n_p, "limit", 0.0);
     const int gate_up = op == EXL3I_MOE_GATE_UP;
+    const int up_only = op == EXL3I_MOE_UP;
     int c;
     memset(g, 0, sizeof *g);
-    if (op != EXL3I_MOE_GATE_UP && op != EXL3I_MOE_DOWN) return RAD_E_INVAL;
+    if (op != EXL3I_MOE_GATE_UP && op != EXL3I_MOE_DOWN && op != EXL3I_MOE_UP) return RAD_E_INVAL;
     for (c = 0; c < (int)(sizeof req / sizeof req[0]); ++c)
         if (!rad_param_find(p, n_p, req[c])) return RAD_E_SCHEMA;
     if (gate_up && !rad_param_find(p, n_p, "a_rot")) return RAD_E_SCHEMA;
@@ -234,13 +282,23 @@ static inline int exl3i_moe_geom_parse(int op, const RadParam* p, int n_p, Exl3i
     g->m = exl3i_rate_parse(dt);
     g->cb = exl3i_codebook_from_name(cb);
     if (g->m < 0 || g->cb < 0) return RAD_E_DTYPE;
-    if (lm != 0.0 && !gate_up) return RAD_E_INVAL;   /* down has no gated product: a limit there is a mistake */
+    if (lm != 0.0 && !gate_up) return RAD_E_INVAL;   /* down/up have no gated product: a limit there is a mistake */
     if (!(lm >= 0.0) || lm > 65504.0) return RAD_E_INVAL;   /* the clipped values must fit f16, as the stock parse's */
     g->limit = gate_up ? (float)lm : 0.0f;
     if (gate_up) {
         /* the stock gu's optional keys this row does not implement: refused by name, not silently ignored */
         if (rad_param_geti(p, n_p, "bi", 0) != 0 || rad_param_geti(p, n_p, "xring", 0) != 0) return RAD_E_UNSUPPORTED;
         if (rad_param_geti(p, n_p, "a_rot", -1) != 0) return RAD_E_INVAL;   /* 1 is prep_gu's sorted-rows form */
+    }
+    if (up_only) {
+        g->glu = 2;   /* default: relu2 */
+        const RadParam* ap = rad_param_find(p, n_p, "act");
+        if (ap) {
+            if (ap->kind != RAD_P_STR || !ap->sval) return RAD_E_SCHEMA;
+            if (strcmp(ap->sval, "relu2") == 0) g->glu = 2;
+            else if (strcmp(ap->sval, "none") == 0) g->glu = 0;
+            else return RAD_E_DTYPE;
+        }
     }
     {
         const RadParam* gp = rad_param_find(p, n_p, "glu");

@@ -1,0 +1,20 @@
+# Built in radiance's tree, or standalone against an installed radiance
+# (`cmake -S arch/qwen4exp_gguf_q6k -B build -DCMAKE_PREFIX_PATH=<radiance prefix>`); see cmake/RadAddPlugin.cmake.
+if(NOT COMMAND rad_add_plugin)
+  cmake_minimum_required(VERSION 3.21)
+  project(qwen4exp_gguf_q6k LANGUAGES CXX)
+  find_package(radiance REQUIRED)
+  rad_plugin_defaults()
+endif()
+
+set(Q4G_SRC ${CMAKE_CURRENT_SOURCE_DIR}/qwen4exp_gguf_q6k.cpp)
+set(Q4G_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../libquant)
+if(EXISTS ${Q4G_GGML_DIR}/lq_ggml_planes.cpp)
+  list(APPEND Q4G_SRC ${Q4G_GGML_DIR}/lq_ggml_planes.cpp ${Q4G_GGML_DIR}/lq_ggml_tables.cpp)
+  set(Q4G_HAVE_GGML ON)
+endif()
+rad_add_plugin(qwen4exp_gguf_q6k architectures SOURCES ${Q4G_SRC})
+if(Q4G_HAVE_GGML)
+  target_compile_definitions(qwen4exp_gguf_q6k PRIVATE RAD_ARCH_HAVE_GGML=1)
+  target_include_directories(qwen4exp_gguf_q6k PRIVATE ${Q4G_GGML_DIR})
+endif()

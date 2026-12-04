@@ -973,6 +973,7 @@ const PreEntry k_pre[] = {
     { "solar-open", { kQwen2 }, true },
     { "grok-2", { kQwen2 }, true },
     { "qwen35", { "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
+    { "qwen4", { "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
     { "gpt-4o", { kGpt4o }, true },
     { "llama4", { kGpt4o }, true },
     { "tekken", { "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
@@ -1047,6 +1048,7 @@ int vocab_from_gguf(const GgufFile& g, VocabBuild& out) {
                     "tokenizer.json instead, which needs no table.", pre.c_str());
             return RAD_E_UNSUPPORTED;
         }
+        if (pre == "qwen4") out.ignore_merges = true;
         for (const char* r : e->regex) {
             if (!r) break;
             VocabStep s;

@@ -264,6 +264,7 @@ private:
      * the shared experts re-spelled under the block's mlp.shared_experts prefix. The routed
      * stacks stay where the reader's fastest-first flip leaves them. */
     int bailingmoe3_layouts();
+    int qwen4exp_layouts();
 
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;

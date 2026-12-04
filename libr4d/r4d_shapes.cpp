@@ -74,6 +74,7 @@
 
 #include "rad_sample.h"
 #include "rad_kv_fp8.h"
+#include "rad_builder.h"
 
 namespace {
 
@@ -562,6 +563,24 @@ extern "C" int r4d_shape_hc_write(const RadParam* p, int n_p, int operand, RadOp
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_gather_hc_write(const RadParam* p, int n_p, int operand,
+                                         RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t k = pi(p, n_p, "top_k");
+    if (M <= 0 || n <= 0 || k <= 0 || hc <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M * k, n),
+        opd(D, M, k),
+        opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        opd(D, M, n),
+        opd(D, M),
+        in_unit(opd(D, M, hc)),
+        opd(D, M, hc * n),
+    };
+    R4D_PICK(l);
+}
+
 /* hc_project's three: the bf16 stream (in place), the layer's unit f32 direction, and the int32
  * per-row switch. The switch is an index domain: 0 or 1. */
 extern "C" int r4d_shape_hc_project(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -943,7 +962,7 @@ extern "C" int r4d_shape_kv_store(const RadParam* p, int n_p, int operand,
         /* A scatter destination, so no slot may repeat (two tokens on one slot race). It indexes
          * positions, n_blocks * block_size, which is no operand's leading extent. */
         opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd(KV, nb, kvh, bs, 2 * hd),
+        opd(KV, nb, kvh, bs, rad_kv_row_elems(KV, hd)),
     };
     R4D_PICK(l);
 }
@@ -1278,7 +1297,7 @@ extern "C" int r4d_shape_attn_paged(const RadParam* p, int n_p, int operand,
     const uint32_t KV = dt_act(p, n_p, "kv_dtype");
     const RadOpdDesc l[] = {
         opd(Q, q_len, nh, hd),
-        opd(KV, nblk, kvh, bs, 2 * hd),
+        opd(KV, nblk, kvh, bs, rad_kv_row_elems(KV, hd)),
         /* A block-table entry indexes n_blocks; it is read-side, so it may repeat. */
         opd_idx(1, nblk, nblk),
         /* Fixed at ctx, not drawn: a shorter context would make causal attention read a missing
@@ -1410,7 +1429,7 @@ extern "C" int r4d_shape_qk_norm_rope_gate_kv_store(const RadParam* p, int n_p, 
         opd_none(), opd_none(),
         opd((uint32_t)RAD_BF16, M, kvh, hd),
         opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd(KV, nb, kvh, bs, 2 * hd),
+        opd(KV, nb, kvh, bs, rad_kv_row_elems(KV, hd)),
     };
     R4D_PICK(l);
 }
@@ -1452,7 +1471,7 @@ extern "C" int r4d_shape_qkv_norm_rope_kv_store(const RadParam* p, int n_p, int 
     const RadOpdDesc l[] = {
         opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
         opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd(KV, nb, kvh, bs, 2 * hd),
+        opd(KV, nb, kvh, bs, rad_kv_row_elems(KV, hd)),
     };
     R4D_PICK(l);
 }

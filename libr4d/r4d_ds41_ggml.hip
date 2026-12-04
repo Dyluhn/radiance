@@ -3682,17 +3682,21 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     if (!gt) return R4D_NO(RAD_E_DTYPE);
     const long long N = r4d_geti_or(a, nN, 0), K = r4d_geti_or(a, nK, 0);
     if (N <= 0 || K <= 0 || K % gt->qk || N > 0x7fffffffLL || K > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
-    if (x->rank != 2 || x->dtype != RAD_BF16 || x->shape[1] != K || !gg_inner1(x)) return R4D_NO(RAD_E_SHAPE);
-    const long long M = x->shape[0], Mb = r4d_geti_or(a, "M", 0);
+    if (x->dtype != RAD_BF16) return R4D_NO(RAD_E_SHAPE);
+    long long M = 0;
+    const long long xp = r4d_rows_pitch(x, K, &M);
+    if (xp < 0 || (M > 1 && xp < K)) return R4D_NO(RAD_E_SHAPE);
+    const long long Mb = r4d_geti_or(a, "M", 0);
     if (M <= 0 || M > 0x7fffffffLL || (Mb > 0 && M > Mb)) return R4D_NO(RAD_E_SHAPE);
-    if (y->rank != 2 || y->dtype != (logits ? (uint32_t)RAD_F32 : (uint32_t)RAD_BF16) ||
-        y->shape[1] != N || y->shape[0] < M || !gg_inner1(y))
-        return R4D_NO(RAD_E_SHAPE);
+    if (y->dtype != (logits ? (uint32_t)RAD_F32 : (uint32_t)RAD_BF16)) return R4D_NO(RAD_E_SHAPE);
+    long long My = 0;
+    const long long yp = r4d_rows_pitch(y, N, &My);
+    if (yp < 0 || My < M || (M > 1 && yp < N)) return R4D_NO(RAD_E_SHAPE);
     int ty = 0;
     long long w_ld = 0;
     const int rc = gg_weight2(w, gt, N, K, &ty, &w_ld);
     if (rc != RAD_OK) return rc;
-    const long long x_ld = M > 1 ? x->stride[0] : K, y_ld = M > 1 ? y->stride[0] : N;
+    const long long x_ld = M > 1 ? xp : K, y_ld = M > 1 ? yp : N;
     const int x_al = gg_al16(x->data, x_ld) ? 1 : 0;
     const long long tb = gg_r16(gg_tab_bytes(ty));
     /* Every pass of up to kGgDecodeRows rows runs the decode kernel, whichever row (gemv or tiled)

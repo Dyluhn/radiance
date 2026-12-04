@@ -367,7 +367,7 @@ static __device__ __forceinline__ void svh_early(const Planes& w, int col_local,
 // yr16 (exl3i, EPI 2 without EPIB): the weight's rows are in R16 order -- output s = n0 + e is stored at column
 // ((s >> 4) & 7) width / 8 + (s >> 7) 16 + (s & 15) = t width / 8 + cb 16 + 8 h + e (exl3i_encoding.h); svh stays
 // indexed by s. 0: n0.
-template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false>
+template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false, bool UP = false>
 static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, const Planes& w, const v8f (&acc)[NPW],
                                                       int col_local, int ksplit, int lane, int cb, int row,
                                                       bool in_run, bool live, float* lds,
@@ -447,7 +447,8 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
   lds_barrier();
   [[maybe_unused]] float epc_e[8], epc_o[8];  // EPIC: the even / odd tiles' sums
   if (!ksplit && writer && in_run) {
-#pragma unroll
+    // Do not unroll OPW when MATS==2: keeping gate+up+svh+tanhf/expf rolled cuts ~40 VGPRs in the epilogue,
+    // lifting gate_up decode occupancy from 1 WG/CU (143 VGPRs) to 2 WGs/CU (<=128 VGPRs) with zero K-loop cost.
     for (int o = 0; o < OPW; o++) {
       const int t = col_local * OPW + o;
       const int n0 = cb * 128 + 16 * t + 8 * h;
@@ -463,7 +464,8 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
           load_h8(w.svh + width + n0, su);
         }
         union { _Float16 hv[8]; v4u u; } out;
-#pragma unroll
+        // Keep rolled: unrolling 8x tanhf/expf bloats gate_up to 145 VGPRs, losing 25-50% occupancy.
+#pragma nounroll
         for (int e = 0; e < 8; e++) {
           float gv = (g[e] * RS) * sg[e], uv = (u[e] * RS) * su[e];
           /* swiglu_clamped's clip, before the activation: the gate above only, the up side on both sides. A limit of
@@ -512,7 +514,19 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
           load_h8(w.svh + n0, sv);
         }
         const int ny = yr16 ? t * (width / 8) + cb * 16 + 8 * h : n0;   // the store's column (R16: the vocabulary row)
-        if (p.y_dt == 2) {  // the dense GEMM's f16 y
+        if constexpr (UP) {  // moe_exl3_up: f16 activation (relu2 when p.glu == 2, else identity), optional h_rot stage
+          union { _Float16 hv[8]; v4u u; } oh;
+#pragma unroll
+          for (int e = 0; e < 8; e++) {
+            float v = (r[e] * RS) * sv[e];
+            if (p.glu == 2) v = v > 0.0f ? fminf(v * v, 65504.0f) : 0.0f;
+            oh.hv[e] = live ? (_Float16)v : (_Float16)0.f;
+          }
+          if (p.h_rot)
+            *(v4u*)((_Float16*)((unsigned char*)lds + 8 * 256 * 4) + (lane & 15) * 128 + 16 * t + 8 * h) = oh.u;
+          else
+            st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + ny, oh.u);
+        } else if (p.y_dt == 2) {  // the dense GEMM's f16 y
           union { _Float16 hv[8]; v4u u; } oh;
 #pragma unroll
           for (int e = 0; e < 8; e++) oh.hv[e] = live ? (_Float16)((r[e] * RS) * sv[e]) : (_Float16)0.f;
@@ -539,13 +553,14 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
       }
     }
   }
-  if (MATS == 2 && p.h_rot) {  // (MATS is a template constant: down compiles none of this)
+  if ((MATS == 2 || UP) && p.h_rot) {  // (MATS / UP are template constants: down compiles none of this)
     // v3 EPI 1 (h_rot): the block's h rows, staged above, rotated with DOWN's suh -- exactly down's step 1
     // (prep_rotate for down: x = h f16, suh = down's, rotate128's rounding), so the pair is bit-identical to the
     // h_rot = 0 pair. One wave a row of the pass; a row not in the run is not written, a dropped row is zeros.
     lds_barrier();
     typedef const __attribute__((address_space(1))) v2u* gv2;
-    const _Float16* hst = (const _Float16*)((const unsigned char*)lds + kHrotStage);
+    constexpr int kStageOff = MATS == 2 ? kHrotStage : 8 * 256 * 4;
+    const _Float16* hst = (const _Float16*)((const unsigned char*)lds + kStageOff);
     const int nwv = (int)EXL3R4D_BDIM / WAVE32, wv = __builtin_amdgcn_readfirstlane((int)(threadIdx.x / WAVE32));
     const int rc = row - (lane & 15);
     const v2u sr = *(gv2)((const unsigned char*)w.dn_suh + (size_t)(cb * 128 + 4 * lane) * 2);

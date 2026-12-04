@@ -233,12 +233,26 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                   RAD_STR("dtype", g.dtype)),
                        RAD_NOWEIGHTS),
                    {w.src}, {w.hin});
-    op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
-                                RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                RAD_INT("vocab_offset", g.vocab_off)),
-                     RAD_WEIGHTS(w_tok)),
-                 {}, {w.e});
+    {
+        RadEncoding tok_enc{};
+        const char* tok_ggml = weight_enc(b, nm.f("token_embd.weight"), &tok_enc)
+                                   ? ggml_type_of(tok_enc) : nullptr;
+        if (tok_ggml)
+            op_embed = rw(b, RAD_OP(b, "embed_lookup_ggml",
+                             RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
+                                        RAD_INT("n_vocab", g.n_vocab), RAD_STR("type", tok_ggml),
+                                        RAD_STR("dtype", g.dtype),
+                                        RAD_INT("vocab_offset", g.vocab_off)),
+                             RAD_WEIGHTS(w_tok)),
+                         {}, {w.e});
+        else
+            op_embed = rw(b, RAD_OP(b, "embed_lookup",
+                             RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
+                                        RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                        RAD_INT("vocab_offset", g.vocab_off)),
+                             RAD_WEIGHTS(w_tok)),
+                         {}, {w.e});
+    }
     if (media) RAD_ARCH_TRY(mrows.declare(b, rows, g.n_embd, w.e));
     /* The trunk's table is vocab-sharded, so the lookup is partial and needs an exact
      * all-reduce. */
@@ -335,12 +349,26 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 
     /* The trunk's lm_head over the head's hidden state, banded at the logits buffer's extent (one
      * row per drafting sequence). */
-    op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                 RAD_INT("n_vocab", g.n_vocab),
-                                 RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
-                      RAD_WEIGHTS(w_lm)),
-                  {w.hout}, {w.logits});
+    {
+        RadEncoding lm_enc{};
+        const char* lm_ggml = weight_enc(b, nm.f("output.weight"), &lm_enc)
+                                  ? ggml_type_of(lm_enc) : nullptr;
+        if (lm_ggml)
+            op_logits = rw(b, RAD_OP(b, "logits_gemm_ggml",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                         RAD_INT("n_vocab", g.n_vocab),
+                                         RAD_INT("n_embd", g.n_embd), RAD_STR("type", lm_ggml),
+                                         RAD_STR("dtype", g.dtype)),
+                              RAD_WEIGHTS(w_lm)),
+                          {w.hout}, {w.logits});
+        else
+            op_logits = rw(b, RAD_OP(b, "logits_gemm",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                         RAD_INT("n_vocab", g.n_vocab),
+                                         RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
+                              RAD_WEIGHTS(w_lm)),
+                          {w.hout}, {w.logits});
+    }
     if (!op_carry || !op_logits) return RAD_E_INVAL;
 
     /* ---- The 2-bit draft head (rationale in rad_block_mtp_q.h): fewer bytes per draft round,

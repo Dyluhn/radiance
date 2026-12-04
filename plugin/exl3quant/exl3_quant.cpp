@@ -105,6 +105,13 @@ const DenseRule kDense[] = {
     { "ssm_z", { "linear_attn.in_proj_z", nullptr }, false },
     { "ssm_out", { "linear_attn.out_proj", nullptr }, false },
     { "ssm_ab", { "linear_attn.in_proj_ab", nullptr }, false },   /* a | b | padding, one trellis */
+    /* Amazon Ergo dense & shared-expert weights */
+    { "attn_qkv", { "attention.wqkv", nullptr }, false },
+    { "attn_wo", { "attention.wo", nullptr }, false },
+    { "ffn_up_dense", { "feed_forward.up", nullptr }, false },
+    { "ffn_down_dense", { "feed_forward.down", nullptr }, false },
+    { "ffn_up_shexp", { "shared_expert.up_proj", nullptr }, false },
+    { "ffn_down_shexp", { "shared_expert.down_proj", nullptr }, false },
 };
 
 const DenseRule kMtpRules[] = {
@@ -147,6 +154,13 @@ bool parse_name(const char* s, Name* out) {
         out->part[0] = "down_proj";
         return out->layer >= 0 && out->expert >= 0;
     }
+    if (at = -1, std::sscanf(s, "blk.%d.ffn_up_exps.%lld.weight%n", &out->layer, &out->expert,
+                             &at) == 2 &&
+        at > 0 && s[at] == 0) {
+        out->stacked = false;
+        out->part[0] = "up_proj";
+        return out->layer >= 0 && out->expert >= 0;
+    }
     char part[4104];
     if (at = -1, std::sscanf(s, "blk.%d.ssm_in.weight%n", &out->layer, &at) == 1 && at > 0 &&
         s[at] == 0)
@@ -169,32 +183,59 @@ bool parse_name(const char* s, Name* out) {
 }
 
 /* The prefix a dense/mtp weight's projections live under, and its source layer bound. */
-int prefix_for(const char* weight, const Name& nm, exl3::Source* s, char* prefix, size_t n) {
-    if (nm.kind == Name::kHead || nm.kind == Name::kEmbed)
-        prefix[0] = 0;   /* top-level tensors: lm_head and the full embed_tokens name */
-    else if (nm.kind == Name::kMtp)
+int prefix_for(const char* weight, Name& nm, exl3::Source* s, char* prefix, size_t n) {
+    if (nm.kind == Name::kHead) {
+        prefix[0] = 0;   /* top-level tensor: lm_head (default) or output (Ergo) */
+        exl3::Tensor t;
+        std::string why;
+        const int f0 = s->find("lm_head.trellis", &t, &why);
+        if (f0 < 0) { say(weight, why); return RAD_E_FORMAT; }
+        if (f0 == 0) {
+            const int f1 = s->find("output.trellis", &t, &why);
+            if (f1 < 0) { say(weight, why); return RAD_E_FORMAT; }
+            if (f1 == 1) nm.part[0] = "output";
+        }
+    } else if (nm.kind == Name::kEmbed) {
+        prefix[0] = 0;   /* top-level tensor: model.language_model.embed_tokens or tok_embeddings (Ergo) */
+        exl3::Tensor t;
+        std::string why;
+        const int f0 = s->find("model.language_model.embed_tokens.trellis", &t, &why);
+        if (f0 < 0) { say(weight, why); return RAD_E_FORMAT; }
+        if (f0 == 0) {
+            const int f1 = s->find("tok_embeddings.trellis", &t, &why);
+            if (f1 < 0) { say(weight, why); return RAD_E_FORMAT; }
+            if (f1 == 1) nm.part[0] = "tok_embeddings";
+        }
+    } else if (nm.kind == Name::kMtp)
         std::snprintf(prefix, n,
                       std::strncmp(nm.part[0], "mlp.", 4) == 0 ? "mtp.layers.0" : "mtp");
     else if (nm.kind == Name::kMoE) {   /* one expert's projections, at the checkpoint's MoE path (design 3.1) */
         if (nm.layer < s->n_layers()) {
-            /* Default to Qwen 3.5 MoE naming, or use Gemma 4 naming (no mlp.) when found. If neither
-             * exists, keep Qwen naming so resolve_i reports the missing trellis. */
+            /* Default to Qwen 3.5 MoE naming, or Gemma 4 (no mlp.), or Ergo (layers.<L>.feed_forward.experts.<E>). */
             std::snprintf(prefix, n, "model.language_model.layers.%d.mlp.experts.%lld", nm.layer,
                           nm.expert);
-            char g4[160];
+            char g4[160], eg[160];
             std::snprintf(g4, sizeof g4, "model.language_model.layers.%d.experts.%lld", nm.layer,
+                          nm.expert);
+            std::snprintf(eg, sizeof eg, "layers.%d.feed_forward.experts.%lld", nm.layer,
                           nm.expert);
             exl3::Tensor t;
             std::string why;
             const int fq = s->find(std::string(prefix) + "." + nm.part[0] + ".trellis", &t, &why);
-            const int fg = fq == 0 ? s->find(std::string(g4) + "." + nm.part[0] + ".trellis", &t, &why) : 0;
-            if (fq < 0 || fg < 0) { say(weight, why); return RAD_E_FORMAT; }
-            if (fg == 1) std::snprintf(prefix, n, "%s", g4);
+            if (fq < 0) { say(weight, why); return RAD_E_FORMAT; }
+            if (fq == 0) {
+                const int fg = s->find(std::string(g4) + "." + nm.part[0] + ".trellis", &t, &why);
+                if (fg < 0) { say(weight, why); return RAD_E_FORMAT; }
+                if (fg == 1) {
+                    std::snprintf(prefix, n, "%s", g4);
+                } else {
+                    const int fe = s->find(std::string(eg) + "." + nm.part[0] + ".trellis", &t, &why);
+                    if (fe < 0) { say(weight, why); return RAD_E_FORMAT; }
+                    if (fe == 1) std::snprintf(prefix, n, "%s", eg);
+                }
+            }
         }
         else if (nm.layer == s->n_layers()) {
-            /* The MTP twin: the head's own routed experts ride the ordinary layer-parallel naming
-             * at the source's layer count. The selection key stays the name, so a
-             * container without an mtp.* block in it simply never carries the row. */
             std::snprintf(prefix, n, "mtp.layers.0.mlp.experts.%lld", nm.expert);
         }
         else {
@@ -205,12 +246,21 @@ int prefix_for(const char* weight, const Name& nm, exl3::Source* s, char* prefix
         }
         return RAD_OK;
     }
-    else if (nm.layer < s->n_layers())
+    else if (nm.layer < s->n_layers()) {
         std::snprintf(prefix, n, "model.language_model.layers.%d", nm.layer);
+        char eg[128];
+        std::snprintf(eg, sizeof eg, "layers.%d", nm.layer);
+        exl3::Tensor t;
+        std::string why;
+        const int fq = s->find(std::string(prefix) + "." + nm.part[0] + ".trellis", &t, &why);
+        if (fq < 0) { say(weight, why); return RAD_E_FORMAT; }
+        if (fq == 0) {
+            const int fe = s->find(std::string(eg) + "." + nm.part[0] + ".trellis", &t, &why);
+            if (fe < 0) { say(weight, why); return RAD_E_FORMAT; }
+            if (fe == 1) std::snprintf(prefix, n, "%s", eg);
+        }
+    }
     else if (nm.layer == s->n_layers())
-        /* The MTP virtual layer: the head's attention and feed-forward names ride the ordinary
-         * naming at the source's layer count, under the head's scope (the twin's
-         * convention). A container without an mtp.* block simply never carries the row. */
         std::snprintf(prefix, n, "mtp.layers.0");
     else {
         say(weight, "layer " + std::to_string(nm.layer) + " is past the source's " +
@@ -272,6 +322,7 @@ struct OptsI {
     int m = -1;    /* rate=: m / 16, or -1 (the source's) */
     int cb = -1;   /* codebook=, required */
     int r16 = 0;   /* rows=r16: rows stored in R16 order (the head; exl3i_encoding.h, /r16) */
+    int km = 0;    /* tiles=km: record stored pre-tiled k-major (/km, zero load-time relayout) */
 };
 
 const char kNameI[] = "exl3i";
@@ -288,6 +339,9 @@ const RadQuantOption kOptionsI[] = {
      "natural (default) | r16: the rows were quantized in R16 order (ourq --head-perm R16.npy, "
      "the head; checked against src/stamp.json and the permutation file when readable) and "
      "stay so; the kernel un-permutes its output"},
+    {"tiles", RAD_P_STR, nullptr,
+     "rows (default) | km: keep k-major tile order directly in the record plane (/km suffix, "
+     "zero transpose at convert and load, enables direct O_DIRECT SSD tiering for whole experts)"},
 };
 
 bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
@@ -315,15 +369,26 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
                 *why = std::string("rows=") + o[i].sval + " is not natural or r16";
                 return false;
             }
+        } else if (!std::strcmp(k, "tiles") && str) {
+            if (!std::strcmp(o[i].sval, "km")) out->km = 1;
+            else if (!std::strcmp(o[i].sval, "rows")) out->km = 0;
+            else {
+                *why = std::string("tiles=") + o[i].sval + " is not rows or km";
+                return false;
+            }
         } else {
             *why = std::string("option '") + k +
-                   "' is not one this quantiser takes (src, codebook, rate, rows)";
+                   "' is not one this quantiser takes (src, codebook, rate, rows, tiles)";
             return false;
         }
     }
     if (out->src.empty()) { *why = "src=DIR (the level) is required"; return false; }
     if (out->cb < 0) {
         *why = "codebook= is required (mad or gf2: the trellis does not say)";
+        return false;
+    }
+    if (out->r16 && out->km) {
+        *why = "rows=r16 and tiles=km cannot both be set";
         return false;
     }
     return true;
@@ -531,9 +596,9 @@ bool perm_agrees(const std::string& dir, int r16, int64_t rows, std::string* why
     return true;
 }
 
-/* m of one projection's trellis (I16 [k/16, n/16, m]). */
+/* m of one projection's trellis (I16 [k/16, n/16, m]). If k == 0 && n == 0, infer *out_k / *out_n. */
 int trellis_m(exl3::Source* s, const std::string& base, int64_t k, int64_t n, exl3::Tensor* t,
-              std::string* why) {
+              std::string* why, int64_t* out_k = nullptr, int64_t* out_n = nullptr) {
     const int f = s->find(base + ".trellis", t, why);
     if (f < 0) return RAD_E_IO;
     if (f == 0) { *why = base + ".trellis is not in the source"; return RAD_E_NOTFOUND; }
@@ -548,14 +613,17 @@ int trellis_m(exl3::Source* s, const std::string& base, int64_t k, int64_t n, ex
                ": not 16 K for a rate in 1/8 steps up to 8";
         return RAD_E_FORMAT;
     }
-    if (t->shape[0] * 16 != k || t->shape[1] * 16 != n) {
+    const int64_t tk = t->shape[0] * 16, tn = t->shape[1] * 16;
+    if ((k > 0 && tk != k) || (n > 0 && tn != n)) {
         *why = base + ".trellis is [" + std::to_string(t->shape[0]) + ", " +
                std::to_string(t->shape[1]) + ", " + std::to_string(m) + "]: tiles of a [" +
-               std::to_string(t->shape[0] * 16) + ", " + std::to_string(t->shape[1] * 16) +
+               std::to_string(tk) + ", " + std::to_string(tn) +
                "] weight; this part is k=" + std::to_string(k) + " in, n=" + std::to_string(n) +
                " out";
         return RAD_E_SHAPE;
     }
+    if (out_k) *out_k = tk;
+    if (out_n) *out_n = tn;
     return (int)m;
 }
 
@@ -564,21 +632,19 @@ std::string part_base(const char* prefix, const Name& nm, int i) {
     return prefix[0] ? std::string(prefix) + "." + nm.part[i] : std::string(nm.part[i]);
 }
 
-/* The rate agreement this checks is the one a weight can see: the parts of ONE stacked weight
- * (gate vs up of the same expert) must agree. Design 3.1 point 4 asks more -- every expert of the
- * layer at the same rate -- but the importer resolves one weight at a time and never sees a second
- * expert, so the cross-expert half holds exactly when the recipe names rate=: the op.m check below
- * then turns any expert off the recipe's rate into a refusal. Without rate= the source's rates pass
- * expert by expert, mixed across experts as they please. */
 int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, exl3::Source* s,
-              const char* prefix, int* m, std::string* why) {
+              const char* prefix, int* m, int64_t* out_rows, int64_t* out_cols, std::string* why) {
     const int n_part = nm.part[1] ? 2 : 1;
+    const bool infer = w->rows == 0 && w->cols == 0;
+    int64_t k_exp = infer ? 0 : w->cols;
+    int64_t n_exp = infer ? 0 : w->rows / n_part;
     *m = -1;
     for (int i = 0; i < n_part; ++i) {
         exl3::Tensor t;
-        const int mm = trellis_m(s, part_base(prefix, nm, i), w->cols,
-                                 n_part == 2 ? w->rows / 2 : w->rows, &t, why);
+        int64_t tk = 0, tn = 0;
+        const int mm = trellis_m(s, part_base(prefix, nm, i), k_exp, n_exp, &t, why, &tk, &tn);
         if (mm < 0) return mm;
+        if (infer && i == 0) { k_exp = tk; n_exp = tn; }
         if (*m >= 0 && *m != mm) {
             char a[16], b[16];
             *why = "a stacked weight's parts are K=" + std::string(exl3i_rate_str(*m, a)) +
@@ -593,12 +659,14 @@ int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, exl3::So
                "rate=" + exl3i_rate_str(op.m, b);
         return RAD_E_DTYPE;
     }
+    if (out_rows) *out_rows = n_exp * n_part;
+    if (out_cols) *out_cols = k_exp;
     return RAD_OK;
 }
 
-/* The shared front of encoding / quantize: name, options, source, stamp, prefix, rate. */
+/* The shared front of encoding / quantize: name, options, source, stamp, prefix, rate, shape. */
 int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI* op,
-            exl3::Source** s, char* prefix, size_t np, int* m) {
+            exl3::Source** s, char* prefix, size_t np, int* m, int64_t* out_rows, int64_t* out_cols) {
     std::string why;
     if (!parse_name(w->name, nm)) return RAD_E_UNSUPPORTED;
     if (nm->fused) {
@@ -610,8 +678,13 @@ int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI
         say(w->name, "rows=r16: the experts' rows are natural (the R16 order is the output head's)");
         return RAD_E_UNSUPPORTED;
     }
-    if (w->rank != 2 || w->rows <= 0 || w->cols <= 0 || w->rows % EXL3_HAD ||
-        w->cols % EXL3_HAD || (nm->stacked && w->rows % (2 * EXL3_HAD))) {
+    if (op->km && nm->stacked) {
+        say(w->name, "tiles=km is only supported for unstacked weights");
+        return RAD_E_UNSUPPORTED;
+    }
+    const bool infer = w->rows == 0 && w->cols == 0;
+    if (!infer && (w->rank != 2 || w->rows <= 0 || w->cols <= 0 || w->rows % EXL3_HAD ||
+                   w->cols % EXL3_HAD || (nm->stacked && w->rows % (2 * EXL3_HAD)))) {
         say(w->name, "a [" + std::to_string(w->rows) + ", " + std::to_string(w->cols) +
                      "] weight: EXL3 needs rows and columns in 128s (both rotations), a stacked "
                      "gate_up's halves too");
@@ -620,17 +693,26 @@ int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI
     *s = exl3::Source::open(op->src, &why);
     if (!*s) { say(w->name, why); return RAD_E_FORMAT; }
     if (!stamp_agrees(op->src, *s, *nm, op->cb, &why)) { say(w->name, why); return RAD_E_DTYPE; }
-    if (op->r16 && (nm->stacked || w->rows % 128)) {
-        say(w->name, "rows=r16: rows in 128s, not stacked");
-        return RAD_E_SHAPE;
-    }
-    if (!perm_agrees(op->src, op->r16, w->rows, &why)) { say(w->name, why); return RAD_E_DTYPE; }
     int st = prefix_for(w->name, *nm, *s, prefix, np);
     if (st != RAD_OK) return st;
-    if ((st = resolve_i(w, *nm, *op, *s, prefix, m, &why)) != RAD_OK) {
+    int64_t rows = w->rows, cols = w->cols;
+    if ((st = resolve_i(w, *nm, *op, *s, prefix, m, &rows, &cols, &why)) != RAD_OK) {
         say(w->name, why);
         return st;
     }
+    if (rows <= 0 || cols <= 0 || rows % EXL3_HAD || cols % EXL3_HAD ||
+        (nm->stacked && rows % (2 * EXL3_HAD))) {
+        say(w->name, "inferred [" + std::to_string(rows) + ", " + std::to_string(cols) +
+                     "] is not in 128s");
+        return RAD_E_SHAPE;
+    }
+    if (op->r16 && (nm->stacked || rows % 128)) {
+        say(w->name, "rows=r16: rows in 128s, not stacked");
+        return RAD_E_SHAPE;
+    }
+    if (!perm_agrees(op->src, op->r16, rows, &why)) { say(w->name, why); return RAD_E_DTYPE; }
+    if (out_rows) *out_rows = rows;
+    if (out_cols) *out_cols = cols;
     return RAD_OK;
 }
 
@@ -640,10 +722,12 @@ int encoding_i(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncoding*
     exl3::Source* s = nullptr;
     char prefix[160];
     int m = -1;
-    const int st = front_i(o, n_o, w, &nm, &op, &s, prefix, sizeof prefix, &m);
+    int64_t rows = 0, cols = 0;
+    const int st = front_i(o, n_o, w, &nm, &op, &s, prefix, sizeof prefix, &m, &rows, &cols);
     if (st != RAD_OK) return st;
-    return op.r16 ? exl3i_encoding_make_r16(m, op.cb, nm.stacked, w->rows, w->cols, out)
-                  : exl3i_encoding_make(m, op.cb, nm.stacked, w->rows, w->cols, out);
+    return op.r16 ? exl3i_encoding_make_r16(m, op.cb, nm.stacked, rows, cols, out)
+         : op.km  ? exl3i_encoding_make_km(m, op.cb, nm.stacked, rows, cols, out)
+                  : exl3i_encoding_make(m, op.cb, nm.stacked, rows, cols, out);
 }
 
 int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int64_t row0,
@@ -653,15 +737,16 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
     exl3::Source* s = nullptr;
     char prefix[160];
     int m = -1;
+    int64_t w_rows = 0, w_cols = 0;
     std::string why;
     if (row0 != 0 || rows != w->rows) {
         say(w->name, "this quantiser takes a weight whole (row_block 0)");
         return RAD_E_STATE;
     }
-    const int st = front_i(o, n_o, w, &nm, &op, &s, prefix, sizeof prefix, &m);
+    const int st = front_i(o, n_o, w, &nm, &op, &s, prefix, sizeof prefix, &m, &w_rows, &w_cols);
     if (st != RAD_OK) return st;
     const int n_part = nm.part[1] ? 2 : 1;
-    const int64_t k = w->cols, n = w->rows / n_part, rw = exl3i_row_words(k, m), tw = m / 2;
+    const int64_t k = w_cols, n = w_rows / n_part, rw = exl3i_row_words(k, m), tw = m / 2;
     uint32_t* rec = static_cast<uint32_t*>(planes[EXL3I_PLANE_RECORD]);
     uint16_t* svh = static_cast<uint16_t*>(planes[EXL3I_PLANE_SVH]);
     for (int i = 0; i < n_part; ++i) {
@@ -680,15 +765,20 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
             say(w->name, why);
             return RAD_E_SHAPE;
         }
-        /* exllamav3's [k/16][n/16][m] int16 = tile (tk, tn) at (tk nt + tn) m / 2 words ->
-         * table row tn, k order */
-        std::vector<uint32_t> tr((size_t)(t.bytes() / 4));
-        if (!s->read(t, tr.data(), &why)) { say(w->name, why); return RAD_E_IO; }
-        const int64_t kt = k / 16, nt = n / 16;
-        for (int64_t tn = 0; tn < nt; ++tn)
-            for (int64_t tk = 0; tk < kt; ++tk)
-                std::memcpy(rec + (i * nt + tn) * rw + tk * tw, tr.data() + (tk * nt + tn) * tw,
-                            (size_t)tw * 4);
+        if (op.km) {
+            /* Direct zero-transpose read: safetensors [k/16, n/16, m] int16 is already k-major u32! */
+            if (!s->read(t, rec, &why)) { say(w->name, why); return RAD_E_IO; }
+        } else {
+            /* exllamav3's [k/16][n/16][m] int16 = tile (tk, tn) at (tk nt + tn) m / 2 words ->
+             * table row tn, k order */
+            std::vector<uint32_t> tr((size_t)(t.bytes() / 4));
+            if (!s->read(t, tr.data(), &why)) { say(w->name, why); return RAD_E_IO; }
+            const int64_t kt = k / 16, nt = n / 16;
+            for (int64_t tn = 0; tn < nt; ++tn)
+                for (int64_t tk = 0; tk < kt; ++tk)
+                    std::memcpy(rec + (i * nt + tn) * rw + tk * tw, tr.data() + (tk * nt + tn) * tw,
+                                (size_t)tw * 4);
+        }
     }
     return RAD_OK;   /* codes: one zero bit a row, already zeroed */
 }
@@ -705,15 +795,26 @@ int decode_status(int rc) {
 
 int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* planes,
              int64_t row0, int64_t rows, float* out) {
-    int m = 0, cb = 0, stacked = 0, r16 = 0;
+    int m = 0, cb = 0, stacked = 0, r16 = 0, km = 0;
     int64_t r = 0, c = 0;
-    const int st = exl3i_encoding_read_r16(e, &m, &cb, &stacked, &r, &c, &r16);
+    const int st = exl3i_encoding_read_ext(e, &m, &cb, &stacked, &r, &c, &r16, &km);
     if (st != RAD_OK) return st;
     if (w && (w->rows != r || w->cols != c)) return RAD_E_SHAPE;
     Exl3iView v;
     std::memset(&v, 0, sizeof v);
     v.rows = r; v.cols = c; v.m = m; v.cb = cb;
-    v.record = static_cast<const uint32_t*>(planes[EXL3I_PLANE_RECORD]);
+    std::vector<uint32_t> row_rec;
+    if (km) {
+        const int64_t nt = r / 16, kt = c / 16, tw = m / 2, rw = kt * tw;
+        const uint32_t* src = static_cast<const uint32_t*>(planes[EXL3I_PLANE_RECORD]);
+        row_rec.resize((size_t)(nt * rw));
+        for (int64_t tn = 0; tn < nt; ++tn)
+            for (int64_t tk = 0; tk < kt; ++tk)
+                std::memcpy(row_rec.data() + tn * rw + tk * tw, src + (tk * nt + tn) * tw, (size_t)tw * 4);
+        v.record = row_rec.data();
+    } else {
+        v.record = static_cast<const uint32_t*>(planes[EXL3I_PLANE_RECORD]);
+    }
     v.suh = static_cast<const uint16_t*>(planes[EXL3I_PLANE_SUH]);
     v.svh = static_cast<const uint16_t*>(planes[EXL3I_PLANE_SVH]);
     v.suh1 = stacked ? static_cast<const uint16_t*>(planes[EXL3I_PLANE_SUH1]) : nullptr;

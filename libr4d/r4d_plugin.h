@@ -517,6 +517,31 @@ int     r4d_rad_attn_decode_h256_gqa8_i8(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_gq_h256_gqa8_i8(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h256_gqa8_i8(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa8_i8_scratch(const RadArgs*);
+/* Eight queries per KV head, head_dim 256, paged block 4: Qwen4-35B-A3B QSA layers (TP1/TP2). */
+int     r4d_rad_attn_prefill_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa8_bs4_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_gq_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h256_gqa8_bs4_scratch(const RadArgs*);
+int     r4d_rad_attn_prefill_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa8_bs4_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_gq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_prefill_h256_gqa8_bs4_i4r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa8_bs4_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h256_gqa8_bs4_i4r(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_gq_h256_gqa8_bs4_i4r(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h256_gqa8_bs4_i4r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h256_gqa8_bs4_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_prefill_h256_gqa8_bs4_i6r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa8_bs4_i6r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h256_gqa8_bs4_i6r(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_gq_h256_gqa8_bs4_i6r(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h256_gqa8_bs4_i6r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h256_gqa8_bs4_i6r_scratch(const RadArgs*);
 
 /* -- gated delta net (r4d_gdn_*.hip) -- */
 int r4d_rad_gdn_chunk_scan      (const RadArgs*, RadStream);
@@ -560,6 +585,7 @@ int64_t r4d_rad_mtp_enter_scratch(const RadArgs*);
 int     r4d_rad_hc_read        (const RadArgs*, RadStream);
 int64_t r4d_rad_hc_read_scratch(const RadArgs*);
 int     r4d_rad_hc_write       (const RadArgs*, RadStream);
+int     r4d_rad_gather_hc_write(const RadArgs*, RadStream);
 
 /* -- all-reduce (r4d_ar_entry.hip) -- */
 int  r4d_rad_ar_init(const RadParam*, int, int rank, int world, void** out);
@@ -1066,6 +1092,7 @@ int r4d_shape_mhc_head(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_mtp_enter      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_read        (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_write       (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_gather_hc_write(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_project     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_binary         (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_mul_weight     (const RadParam*, int, int operand, RadOpdDesc*);
@@ -1202,6 +1229,7 @@ int r4d_fuse_ar_rmsnorm_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseSt
 int r4d_fuse_ar_rmsnorm(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_mhc_post_collapse_rmsnorm(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_gather_hc_write  (const RadParam*, int, uint64_t, int, RadFuseStep*);
+int r4d_fuse_gather_hc_write     (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_attn_paged_gate_quant(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_attn_paged_gate_had_quant(const RadParam*, int, uint64_t, int, RadFuseStep*);
 

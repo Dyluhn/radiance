@@ -57,6 +57,7 @@ int exl3i_launch_mad_gemv(const Exl3iGemm* a, int npw, void* s) { (void)npw; (vo
 /* the routed-expert rows' (rows.c lists them; moe.c is compiled in): not exercised here (tests/test_moe.hip) */
 struct Exl3iMoe;
 int exl3i_launch_moe_mad(const struct Exl3iMoe* a, void* s) { (void)a; (void)s; return RAD_OK; }
+int exl3i_launch_moe_gf2(const struct Exl3iMoe* a, void* s) { (void)a; (void)s; return RAD_OK; }
 /* exl3i_rerank's (rows.c lists its row; rerank.c is compiled in): not exercised here (tests/exl3i_rerank_host_test.c) */
 int exl3i_launch_rerank(const Exl3iRerankCall* c, void* s) { (void)c; (void)s; return RAD_OK; }
 /* the embedding gathers' device launchers (embed_exl3i.hip, embed_tq.hip; rows.c lists their rows): not built here, and not
@@ -996,7 +997,7 @@ static void test_row_flags(void) {
     const int n0 = CHECKS;
     int i, u = -1, d = -1;
     const int n = rad_kernel_count();
-    check(n == 12, "rows.c: the table's count");
+    check(n == 14, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
         const char* name = rad_kernel_at(i)->name;
@@ -1008,8 +1009,10 @@ static void test_row_flags(void) {
         if (!strcmp(name, "exl3i_moe_down")) d = i;
     }
     check(u == 8 && d == 9, "the device MoE rows sit at table indices 8 and 9");
-    check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d), "the device MoE rows are concurrent (#26)");
-    check(!rad_kernel_concurrent(10) && !rad_kernel_concurrent(11), "the host MoE references stay ordered");
+    check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d) && rad_kernel_concurrent(12),
+          "the device MoE rows are concurrent (#26)");
+    check(!rad_kernel_concurrent(10) && !rad_kernel_concurrent(11) && !rad_kernel_concurrent(13),
+          "the host MoE references stay ordered");
     printf("N row flags: %d checks\n", CHECKS - n0);
 }
 

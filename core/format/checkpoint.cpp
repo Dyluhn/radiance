@@ -304,6 +304,8 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         if (out->arch == "inkling2loop") out->arch = "inkling2";
         /* ERNIE-5.5 MoE (`ernie5_5_moe`) strips underscores to `ernie55moe`, served by `ernie55`. */
         if (out->arch == "ernie55moe") out->arch = "ernie55";
+        /* Qwen4 MoE (`qwen4_moe`, e.g. Qwen4-35B-A3B) strips underscores to `qwen4moe`, served by `qwen4exp`. */
+        if (out->arch == "qwen4moe") out->arch = "qwen4exp";
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 
@@ -553,6 +555,73 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         g.get_str("bailingmoe3.expert_gating_func", &gating);
         out->kv("score_function", gating);
     }
+    if (a == "qwen4exp") {
+        /* Qwen4-Exp / Qwen4-MoE GGUF (llama.cpp / Unsloth): block_count includes nextn MTP
+         * layers, while arch/qwen4exp_fp8 expects n_layers to be the trunk layer count alone. */
+        const int64_t nextn = gi("nextn_predict_layers", 0);
+        if (nextn > 0 && m.n_layers > nextn) m.n_layers -= nextn;
+        if (m.n_ff == 0) m.n_ff = gi("expert_feed_forward_length", 0);
+        const GgufTensor* emb = g.tensor("token_embd.weight");
+        if (emb && emb->n_dims >= 2 && emb->ne[1] > m.n_vocab) m.n_vocab = emb->ne[1];
+
+        out->kv("qwen4exp.mtp_num_hidden_layers", fmt("%lld", (long long)nextn));
+        out->kv("mtp_num_hidden_layers", fmt("%lld", (long long)nextn));
+        out->kv("qwen4exp.hc_count", fmt("%lld", (long long)gi("hyper_connection.count", 0)));
+        out->kv("qwen4exp.hc_lowrank", fmt("%lld", (long long)gi("hyper_connection.low_rank", 0)));
+
+        const int64_t rdim = gi("rope.dimension_count", 0);
+        if (rdim > 0 && m.head_dim > 0)
+            out->kv("partial_rotary_factor", fmt("%.17g", (double)rdim / (double)m.head_dim));
+        std::vector<int64_t> rsec;
+        if (g.get_i64s("qwen4exp.rope.dimension_sections", &rsec) && rsec.size() >= 3 &&
+            rsec[0] > 0 && rsec[1] > 0 && rsec[2] > 0) {
+            out->kv("rope_parameters.mrope_section",
+                    fmt("%lld %lld %lld", (long long)rsec[0], (long long)rsec[1],
+                        (long long)rsec[2]));
+            out->kv("rope_parameters.mrope_interleaved", "1");
+        }
+
+        const int64_t nk = gi("ssm.group_count", 0);
+        const int64_t nv = gi("ssm.time_step_rank", 0);
+        const int64_t hk = gi("ssm.state_size", 0);
+        const int64_t inner = gi("ssm.inner_size", 0);
+        const int64_t hv = (nv > 0 && inner > 0) ? (inner / nv) : hk;
+        out->kv("qwen4exp.ssm.key_head_count", fmt("%lld", (long long)nk));
+        out->kv("qwen4exp.ssm.value_head_count", fmt("%lld", (long long)nv));
+        out->kv("qwen4exp.ssm.key_head_dim", fmt("%lld", (long long)hk));
+        out->kv("qwen4exp.ssm.value_head_dim", fmt("%lld", (long long)hv));
+        out->kv("output_gate_type", "sigmoid");
+
+        out->kv("qwen4exp.indexer_budget", fmt("%lld", (long long)gi("attention.indexer.top_k", 0)));
+        out->kv("qwen4exp.indexer_n_heads", fmt("%lld", (long long)gi("attention.indexer.head_count", 0)));
+        out->kv("qwen4exp.indexer_head_dim", fmt("%lld", (long long)gi("attention.indexer.key_length", 0)));
+        std::vector<int64_t> crat;
+        if (g.get_i64s("qwen4exp.attention.compress_ratios", &crat)) {
+            for (int64_t r : crat) {
+                if (r > 0) {
+                    out->kv("qwen4exp.indexer_compress_ratio", fmt("%lld", (long long)r));
+                    break;
+                }
+            }
+        }
+
+        std::vector<int64_t> ple_layers;
+        if (g.get_i64s("qwen4exp.ple.layers", &ple_layers) && !ple_layers.empty()) {
+            /* GGUF stores 0-based layer index; qwen4exp_fp8 expects 1-based ple_layer_ids. */
+            out->kv("ple_layer_ids", fmt("%lld", (long long)(ple_layers[0] + 1)));
+            const int64_t ngram = gi("ple.ngram_size", 0);
+            const int64_t hpn   = gi("ple.heads_per_ngram", 0);
+            const int64_t heads = (ngram > 1 && hpn > 0) ? (ngram - 1) * hpn : 0;
+            const int64_t hd    = gi("embedding_length_per_layer_input", 0);
+            out->kv("qwen4exp.ngram_size", fmt("%lld", (long long)ngram));
+            out->kv("qwen4exp.heads_per_ngram", fmt("%lld", (long long)hpn));
+            out->kv("qwen4exp.ple_embed_dim", fmt("%lld", (long long)(heads * hd)));
+            out->kv("qwen4exp.ple_conv_kernel_size", fmt("%lld", (long long)gi("ple.conv_kernel", 0)));
+            out->kv("qwen4exp.eos_token_id", fmt("%lld", (long long)gi("ple.eos_token_id", -1)));
+            out->kv("qwen4exp.split_ngram_parts", "1");
+        }
+        out->kv("gguf_source", "1");
+    }
 
     /* Everything else, stringified, for the plugin. Arrays are summarised (small integer arrays
      * spelled out); tokenizer keys are skipped, since the vocab has its own section. */
@@ -591,24 +660,56 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
 int Checkpoint::open_gguf(const std::string& path) {
     RAD_TRY(gguf_.open(path.c_str()));
     kind_ = Gguf;
-    for (const GgufTensor& t : gguf_.tensors()) {
-        SrcTensor s;
-        s.name  = t.name;
-        s.ggml  = t.ggml_type;
-        s.rad_dtype = gguf_to_rad_dtype(t.ggml_type);
-        /* GGUF is fastest-first; everything from here on is row-major. */
-        for (int d = (int)t.n_dims - 1; d >= 0; --d) s.shape.push_back(t.ne[d]);
-        s.data  = gguf_.tensor_data(t);
-        s.bytes = (int64_t)t.bytes;
-        if (!s.data) {
-            RAD_ERR("%s: '%s' has no readable extent", path.c_str(), t.name.c_str());
+    auto add_gguf_tensors = [&](const GgufFile& gf, const std::string& p) -> int {
+        for (const GgufTensor& t : gf.tensors()) {
+            SrcTensor s;
+            s.name  = t.name;
+            s.ggml  = t.ggml_type;
+            s.rad_dtype = gguf_to_rad_dtype(t.ggml_type);
+            /* GGUF is fastest-first; everything from here on is row-major. */
+            for (int d = (int)t.n_dims - 1; d >= 0; --d) s.shape.push_back(t.ne[d]);
+            s.data  = gf.tensor_data(t);
+            s.bytes = (int64_t)t.bytes;
+            if (!s.data) {
+                RAD_ERR("%s: '%s' has no readable extent", p.c_str(), t.name.c_str());
+                return RAD_E_FORMAT;
+            }
+            index_.emplace(s.name, tensors_.size());
+            tensors_.push_back(std::move(s));
+        }
+        return RAD_OK;
+    };
+    RAD_TRY(add_gguf_tensors(gguf_, path));
+
+    int64_t split_count = 1, split_no = 0;
+    if (gguf_.get_i64("split.count", &split_count) && split_count > 1) {
+        gguf_.get_i64("split.no", &split_no);
+        if (split_no != 0) {
+            RAD_ERR("%s: split GGUF shard %lld of %lld; pass shard 1 (-00001-of-%05lld.gguf)",
+                    path.c_str(), (long long)(split_no + 1), (long long)split_count,
+                    (long long)split_count);
             return RAD_E_FORMAT;
         }
-        index_.emplace(s.name, tensors_.size());
-        tensors_.push_back(std::move(s));
+        const std::string suf = fmt("-00001-of-%05lld.gguf", (long long)split_count);
+        if (path.size() <= suf.size() ||
+            path.compare(path.size() - suf.size(), suf.size(), suf) != 0) {
+            RAD_ERR("%s: split GGUF (split.count=%lld) does not end in '%s'",
+                    path.c_str(), (long long)split_count, suf.c_str());
+            return RAD_E_FORMAT;
+        }
+        const std::string stem = path.substr(0, path.size() - suf.size());
+        for (int64_t i = 2; i <= split_count; ++i) {
+            const std::string sp = stem + fmt("-%05lld-of-%05lld.gguf", (long long)i,
+                                              (long long)split_count);
+            gguf_more_.push_back(std::make_unique<GgufFile>());
+            RAD_TRY(gguf_more_.back()->open(sp.c_str()));
+            RAD_TRY(add_gguf_tensors(*gguf_more_.back(), sp));
+        }
     }
+
     RAD_TRY(meta_from_gguf(gguf_, &meta_));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
+    if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
     return RAD_OK;
 }
 
@@ -4386,6 +4487,430 @@ int Checkpoint::bailingmoe3_layouts() {
             RAD_TRY(add(fmt("blk.%lld.%s", (long long)l, shd[q]), t->shape, std::move(v)));
         }
     }
+    return RAD_OK;
+}
+
+int Checkpoint::qwen4exp_layouts() {
+    /* Reconstruct the HF tensor names and layouts expected by arch/qwen4exp_fp8 from a llama.cpp
+     * / Unsloth qwen4exp GGUF while preserving Q6_K/Q8_0 block encodings bit-for-bit wherever
+     * possible (routed experts, trunk projections, token_embd, lm_head).
+     *
+     * Key GGUF export transforms inverted here (verified against llama.cpp conversion/qwen4exp.py
+     * and conversion/qwen.py):
+     *   1. Every norm except linear_attn.norm (ssm_norm) had +1.0 added -> subtract 1.0f so
+     *      arch/qwen4exp_fp8's wadd=1.0 kernels match bit-for-bit.
+     *   2. Linear attention V heads were permuted from HF grouped [n_k, n_v/n_k, hd] to GGUF
+     *      tiled [n_v/n_k, n_k, hd] on V/Z rows of attn_qkv_gate, V columns of ssm_out,
+     *      rows of ssm_beta_alpha, ssm_a, ssm_dt.bias, and V channels of ssm_conv1d. Because
+     *      head_dim (128) is an exact multiple of Q8_0's block size (32), row and column-block
+     *      un-reordering of Q8_0 matrices is bit-exact with zero dequantization.
+     *   3. ssm_a stores -exp(A_log) -> recover A_log = log(-ssm_a).
+     *   4. Merged tensors are split back: hc_*_down_inject -> [down(lowrank); inject(hc)],
+     *      attn_qkv_gate -> [qkv(2*k_dim+v_dim); z(v_dim)], ssm_beta_alpha -> [b(nv); a(nv)],
+     *      nextn.eh_proj -> cols [fc_embedding(emb), fc_hidden(emb)].
+     *   5. indexer.q_proj + indexer.k_proj are concatenated back into indexer.index_qk_proj.
+     *   6. PLE int64 hash arrays from GGUF KV are exposed as RAD_I64 tensors via gguf_arrays_,
+     *      and per_layer_token_embd.weight is aliased zero-copy as shard_0.weight. */
+    const int64_t n_layer = meta_.m.n_layers;
+    const int64_t emb     = meta_.m.n_embd;
+    const int64_t nextn   = rad_meta_geti(&meta_.m, "qwen4exp.mtp_num_hidden_layers", 0);
+    const int64_t hc      = rad_meta_geti(&meta_.m, "qwen4exp.hc_count", 0);
+    const int64_t lowrank = rad_meta_geti(&meta_.m, "qwen4exp.hc_lowrank", 0);
+    const int64_t n_k     = rad_meta_geti(&meta_.m, "qwen4exp.ssm.key_head_count", 0);
+    const int64_t n_v     = rad_meta_geti(&meta_.m, "qwen4exp.ssm.value_head_count", 0);
+    const int64_t hd_k    = rad_meta_geti(&meta_.m, "qwen4exp.ssm.key_head_dim", 0);
+    const int64_t hd_v    = rad_meta_geti(&meta_.m, "qwen4exp.ssm.value_head_dim", 0);
+    if (n_layer < 1 || n_layer > 4096 || emb < 1 || hc < 2 || lowrank < 1 ||
+        n_k < 1 || n_v < n_k || (n_v % n_k) != 0 || hd_k < 1 || hd_v < 1)
+        return RAD_E_FORMAT;
+    const int64_t v_per_k = n_v / n_k;
+    const int64_t k_dim   = n_k * hd_k;
+    const int64_t v_dim   = n_v * hd_v;
+    const int64_t conv_dim = 2 * k_dim + v_dim;
+
+    auto v_src_idx = [&](int64_t hf_i) -> int64_t {
+        /* HF index (k, r) = k * v_per_k + r was placed at GGUF tiled index r * n_k + k. */
+        const int64_t k = hf_i / v_per_k;
+        const int64_t r = hf_i % v_per_k;
+        return r * n_k + k;
+    };
+
+    auto alias_tensor = [&](const SrcTensor* src, const std::string& dst,
+                            std::vector<int64_t> shape = {}) -> int {
+        if (!src || index_.count(dst)) return RAD_OK;
+        SrcTensor s;
+        s.name      = dst;
+        s.ggml      = src->ggml;
+        s.rad_dtype = src->rad_dtype;
+        s.shape     = shape.empty() ? src->shape : std::move(shape);
+        s.data      = src->data;
+        s.bytes     = src->bytes;
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+        return RAD_OK;
+    };
+    auto alias_rows = [&](const SrcTensor* src, int64_t r0, int64_t nr,
+                          const std::string& dst) -> int {
+        if (!src || index_.count(dst)) return RAD_OK;
+        if (src->shape.size() != 2 || r0 < 0 || nr <= 0 || r0 + nr > src->shape[0] ||
+            src->bytes % src->shape[0] != 0)
+            return RAD_E_SHAPE;
+        const int64_t rb = src->bytes / src->shape[0];
+        SrcTensor s;
+        s.name      = dst;
+        s.ggml      = src->ggml;
+        s.rad_dtype = src->rad_dtype;
+        s.shape     = { nr, src->shape[1] };
+        s.data      = (const uint8_t*)src->data + (size_t)(r0 * rb);
+        s.bytes     = nr * rb;
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+        return RAD_OK;
+    };
+    auto add_f32 = [&](const std::string& dst, std::vector<int64_t> shape,
+                       std::vector<float>&& v) -> int {
+        if (index_.count(dst)) return RAD_OK;
+        SrcTensor s;
+        s.name      = dst;
+        s.rad_dtype = RAD_F32;
+        s.shape     = std::move(shape);
+        s.owned     = std::move(v);
+        s.data      = s.owned.data();
+        s.bytes     = (int64_t)(s.owned.size() * sizeof(float));
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+        return RAD_OK;
+    };
+    auto add_raw = [&](const std::string& dst, uint32_t ggml, uint32_t rad_dt,
+                       std::vector<int64_t> shape, std::unique_ptr<uint8_t[]> buf,
+                       int64_t bytes) -> int {
+        if (index_.count(dst)) return RAD_OK;
+        owned_.push_back(std::move(buf));
+        SrcTensor s;
+        s.name      = dst;
+        s.ggml      = ggml;
+        s.rad_dtype = rad_dt;
+        s.shape     = std::move(shape);
+        s.data      = owned_.back().get();
+        s.bytes     = bytes;
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+        return RAD_OK;
+    };
+    auto add_norm_sub1 = [&](const std::string& src_name, const std::string& dst_name) -> int {
+        const SrcTensor* t = find(src_name);
+        if (!t || index_.count(dst_name)) return RAD_OK;
+        const int64_t n = t->numel();
+        std::vector<float> v((size_t)n);
+        RAD_TRY(piece_f32(*t, 0, n, v.data()));
+        for (float& x : v) x -= 1.0f;
+        return add_f32(dst_name, t->shape, std::move(v));
+    };
+    auto add_i64_kv = [&](const char* kv_key, const std::string& dst_name) -> int {
+        if (index_.count(dst_name)) return RAD_OK;
+        std::vector<int64_t> vals;
+        if (!gguf_.get_i64s(kv_key, &vals) || vals.empty()) return RAD_E_NOTFOUND;
+        std::vector<uint8_t> raw(vals.size() * sizeof(int64_t));
+        std::memcpy(raw.data(), vals.data(), raw.size());
+        gguf_arrays_.push_back(std::move(raw));
+        SrcTensor s;
+        s.name      = dst_name;
+        s.rad_dtype = RAD_I64;
+        s.shape     = { (int64_t)vals.size() };
+        s.data      = gguf_arrays_.back().data();
+        s.bytes     = (int64_t)gguf_arrays_.back().size();
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+        return RAD_OK;
+    };
+
+    /* Vocab edges & final hyper-connection mixer. */
+    RAD_TRY(alias_tensor(find("token_embd.weight"), "model.language_model.embed_tokens.weight"));
+    RAD_TRY(alias_tensor(find("output.weight"), "lm_head.weight"));
+    RAD_TRY(add_norm_sub1("output_hc_norm.weight",
+                          "model.language_model.hyper_connection_mixer.hc_norm.weight"));
+    RAD_TRY(alias_tensor(find("output_hc_down.weight"),
+                         "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"));
+    RAD_TRY(alias_tensor(find("output_hc_up.weight"),
+                         "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight"));
+
+    /* PLE n-gram table & constants. */
+    std::vector<int64_t> ple_layers;
+    if (gguf_.get_i64s("qwen4exp.ple.layers", &ple_layers) && !ple_layers.empty()) {
+        const int64_t pl = ple_layers[0];
+        const std::string pp = fmt("model.language_model.layers.%lld.ple", (long long)pl);
+        const SrcTensor* pt = find("per_layer_token_embd.weight");
+        if (!pt || pt->shape.size() != 2) {
+            RAD_ERR("%s: qwen4exp GGUF declares PLE layer %lld without per_layer_token_embd.weight",
+                    path_.c_str(), (long long)pl);
+            return RAD_E_NOTFOUND;
+        }
+        meta_.kv("qwen4exp.ple_rows", fmt("%lld", (long long)pt->shape[0]));
+        meta_.finish();
+        RAD_TRY(alias_tensor(pt, pp + ".ple_embedding.ngram_embedding.shard_0.weight"));
+        RAD_TRY(add_i64_kv("qwen4exp.ple.layer_multipliers",
+                           pp + ".ple_embedding.layer_multipliers"));
+        RAD_TRY(add_i64_kv("qwen4exp.ple.head_vocab_sizes",
+                           pp + ".ple_embedding.ngram_heads_vocab_sizes"));
+        RAD_TRY(add_i64_kv("qwen4exp.ple.head_offsets",
+                           pp + ".ple_embedding.ngram_heads_offsets"));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.ple_key.weight", (long long)pl)),
+                             pp + ".key_proj.weight"));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.ple_value.weight", (long long)pl)),
+                             pp + ".value_proj.weight"));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.ple_conv1d.weight", (long long)pl)),
+                             pp + ".conv1d.weight"));
+        RAD_TRY(add_norm_sub1(fmt("blk.%lld.ple_norm_key.weight", (long long)pl),
+                              pp + ".norm_key.weight"));
+        RAD_TRY(add_norm_sub1(fmt("blk.%lld.ple_norm_query.weight", (long long)pl),
+                              pp + ".norm_query.weight"));
+        RAD_TRY(add_norm_sub1(fmt("blk.%lld.ple_norm_conv.weight", (long long)pl),
+                              pp + ".norm_conv.weight"));
+    }
+
+    auto map_hc = [&](int64_t l, const char* gk, const std::string& dst_pfx) -> int {
+        RAD_TRY(add_norm_sub1(fmt("blk.%lld.hc_%s_norm.weight", (long long)l, gk),
+                              dst_pfx + ".hc_norm.weight"));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.hc_%s_up.weight", (long long)l, gk)),
+                             dst_pfx + ".input_mix_weight_up.weight"));
+        if (const SrcTensor* di = find(fmt("blk.%lld.hc_%s_down_inject.weight", (long long)l, gk))) {
+            if (di->shape.size() != 2 || di->shape[0] != lowrank + hc) return RAD_E_SHAPE;
+            RAD_TRY(alias_rows(di, 0, lowrank, dst_pfx + ".input_mix_weight_down.weight"));
+            RAD_TRY(alias_rows(di, lowrank, hc, dst_pfx + ".block_inject_weight.weight"));
+        } else {
+            RAD_TRY(alias_tensor(find(fmt("blk.%lld.hc_%s_down.weight", (long long)l, gk)),
+                                 dst_pfx + ".input_mix_weight_down.weight"));
+            RAD_TRY(alias_tensor(find(fmt("blk.%lld.hc_%s_inject.weight", (long long)l, gk)),
+                                 dst_pfx + ".block_inject_weight.weight"));
+        }
+        return RAD_OK;
+    };
+
+    auto map_block = [&](int64_t l, const std::string& pfx) -> int {
+        RAD_TRY(map_hc(l, "attn", pfx + ".attn_hyper_connection"));
+        RAD_TRY(map_hc(l, "ffn",  pfx + ".mlp_hyper_connection"));
+
+        if (const SrcTensor* aq = find(fmt("blk.%lld.attn_q.weight", (long long)l))) {
+            /* Full attention + QSA indexer. */
+            RAD_TRY(alias_tensor(aq, pfx + ".self_attn.q_proj.weight"));
+            RAD_TRY(alias_tensor(find(fmt("blk.%lld.attn_k.weight", (long long)l)),
+                                 pfx + ".self_attn.k_proj.weight"));
+            RAD_TRY(alias_tensor(find(fmt("blk.%lld.attn_v.weight", (long long)l)),
+                                 pfx + ".self_attn.v_proj.weight"));
+            RAD_TRY(alias_tensor(find(fmt("blk.%lld.attn_output.weight", (long long)l)),
+                                 pfx + ".self_attn.o_proj.weight"));
+            RAD_TRY(add_norm_sub1(fmt("blk.%lld.attn_q_norm.weight", (long long)l),
+                                  pfx + ".self_attn.q_norm.weight"));
+            RAD_TRY(add_norm_sub1(fmt("blk.%lld.attn_k_norm.weight", (long long)l),
+                                  pfx + ".self_attn.k_norm.weight"));
+            const SrcTensor* iq = find(fmt("blk.%lld.indexer.q_proj.weight", (long long)l));
+            const SrcTensor* ik = find(fmt("blk.%lld.indexer.k_proj.weight", (long long)l));
+            if (iq && ik) {
+                if (iq->shape.size() != 2 || ik->shape.size() != 2 ||
+                    iq->shape[1] != ik->shape[1] || iq->ggml != ik->ggml ||
+                    iq->rad_dtype != ik->rad_dtype)
+                    return RAD_E_SHAPE;
+                const int64_t tot_bytes = iq->bytes + ik->bytes;
+                auto buf = std::make_unique<uint8_t[]>((size_t)tot_bytes);
+                std::memcpy(buf.get(), iq->data, (size_t)iq->bytes);
+                std::memcpy(buf.get() + iq->bytes, ik->data, (size_t)ik->bytes);
+                RAD_TRY(add_raw(pfx + ".self_attn.indexer.index_qk_proj.weight",
+                                iq->ggml, iq->rad_dtype,
+                                { iq->shape[0] + ik->shape[0], iq->shape[1] },
+                                std::move(buf), tot_bytes));
+            }
+            RAD_TRY(add_norm_sub1(fmt("blk.%lld.indexer.q_norm.weight", (long long)l),
+                                  pfx + ".self_attn.indexer.q_layernorm.weight"));
+            RAD_TRY(add_norm_sub1(fmt("blk.%lld.indexer.k_norm.weight", (long long)l),
+                                  pfx + ".self_attn.indexer.k_layernorm.weight"));
+        } else {
+            /* Linear attention (Gated DeltaNet) with V-head un-reordering. */
+            RAD_TRY(alias_tensor(find(fmt("blk.%lld.ssm_norm.weight", (long long)l)),
+                                 pfx + ".linear_attn.norm.weight"));
+
+            /* in_proj_qkv + in_proj_z (from merged attn_qkv_gate or separate attn_qkv / attn_gate). */
+            const SrcTensor* qkvz = find(fmt("blk.%lld.attn_qkv_gate.weight", (long long)l));
+            const SrcTensor* qkv_s = qkvz ? qkvz : find(fmt("blk.%lld.attn_qkv.weight", (long long)l));
+            const SrcTensor* z_s   = qkvz ? qkvz : find(fmt("blk.%lld.attn_gate.weight", (long long)l));
+            if (!qkv_s || !z_s || qkv_s->shape.size() != 2 || z_s->shape.size() != 2 ||
+                qkv_s->bytes % qkv_s->shape[0] != 0 || z_s->bytes % z_s->shape[0] != 0)
+                return RAD_E_SHAPE;
+            {
+                const int64_t rb = qkv_s->bytes / qkv_s->shape[0];
+                const uint8_t* src = (const uint8_t*)qkv_s->data;
+                if (qkvz && qkvz->shape[0] != conv_dim + v_dim) return RAD_E_SHAPE;
+                if (!qkvz && (qkv_s->shape[0] != conv_dim || z_s->shape[0] != v_dim))
+                    return RAD_E_SHAPE;
+                /* Q, K unchanged; V un-reordered per V-head (hd_v rows each). */
+                auto qkv_buf = std::make_unique<uint8_t[]>((size_t)(conv_dim * rb));
+                std::memcpy(qkv_buf.get(), src, (size_t)(2 * k_dim * rb));
+                for (int64_t i = 0; i < n_v; ++i) {
+                    const int64_t j = v_src_idx(i);
+                    std::memcpy(qkv_buf.get() + (size_t)((2 * k_dim + i * hd_v) * rb),
+                                src + (size_t)((2 * k_dim + j * hd_v) * rb),
+                                (size_t)(hd_v * rb));
+                }
+                RAD_TRY(add_raw(pfx + ".linear_attn.in_proj_qkv.weight",
+                                qkv_s->ggml, qkv_s->rad_dtype, { conv_dim, qkv_s->shape[1] },
+                                std::move(qkv_buf), conv_dim * rb));
+
+                const int64_t zrb = z_s->bytes / z_s->shape[0];
+                const uint8_t* zsrc = (const uint8_t*)z_s->data + (qkvz ? (size_t)(conv_dim * zrb) : 0);
+                auto z_buf = std::make_unique<uint8_t[]>((size_t)(v_dim * zrb));
+                for (int64_t i = 0; i < n_v; ++i) {
+                    const int64_t j = v_src_idx(i);
+                    std::memcpy(z_buf.get() + (size_t)(i * hd_v * zrb),
+                                zsrc + (size_t)(j * hd_v * zrb),
+                                (size_t)(hd_v * zrb));
+                }
+                RAD_TRY(add_raw(pfx + ".linear_attn.in_proj_z.weight",
+                                z_s->ggml, z_s->rad_dtype, { v_dim, z_s->shape[1] },
+                                std::move(z_buf), v_dim * zrb));
+            }
+
+            /* ssm_out: un-reorder V-head column blocks bit-exactly. */
+            if (const SrcTensor* so = find(fmt("blk.%lld.ssm_out.weight", (long long)l))) {
+                if (so->shape.size() != 2 || so->shape[1] != v_dim || so->bytes % so->shape[0] != 0)
+                    return RAD_E_SHAPE;
+                const int64_t R = so->shape[0], rb = so->bytes / R;
+                if (rb % n_v != 0) return RAD_E_SHAPE;
+                const int64_t hb = rb / n_v;   /* bytes per V-head column chunk (whole blocks) */
+                auto obuf = std::make_unique<uint8_t[]>((size_t)so->bytes);
+                const uint8_t* src = (const uint8_t*)so->data;
+                for (int64_t r = 0; r < R; ++r)
+                    for (int64_t i = 0; i < n_v; ++i) {
+                        const int64_t j = v_src_idx(i);
+                        std::memcpy(obuf.get() + (size_t)(r * rb + i * hb),
+                                    src + (size_t)(r * rb + j * hb), (size_t)hb);
+                    }
+                RAD_TRY(add_raw(pfx + ".linear_attn.out_proj.weight",
+                                so->ggml, so->rad_dtype, so->shape, std::move(obuf), so->bytes));
+            }
+
+            /* ssm_beta_alpha (rows [0, n_v) = beta, [n_v, 2*n_v) = alpha) -> in_proj_a, in_proj_b. */
+            const SrcTensor* ba = find(fmt("blk.%lld.ssm_beta_alpha.weight", (long long)l));
+            const SrcTensor* bs = ba ? ba : find(fmt("blk.%lld.ssm_beta.weight", (long long)l));
+            const SrcTensor* as = ba ? ba : find(fmt("blk.%lld.ssm_alpha.weight", (long long)l));
+            if (bs && as) {
+                if (bs->shape.size() != 2 || as->shape.size() != 2 ||
+                    bs->bytes % bs->shape[0] != 0 || as->bytes % as->shape[0] != 0)
+                    return RAD_E_SHAPE;
+                if (ba && ba->shape[0] != 2 * n_v) return RAD_E_SHAPE;
+                const int64_t brb = bs->bytes / bs->shape[0];
+                const int64_t arb = as->bytes / as->shape[0];
+                const uint8_t* bsrc = (const uint8_t*)bs->data;
+                const uint8_t* asrc = (const uint8_t*)as->data + (ba ? (size_t)(n_v * arb) : 0);
+                auto bbuf = std::make_unique<uint8_t[]>((size_t)(n_v * brb));
+                auto abuf = std::make_unique<uint8_t[]>((size_t)(n_v * arb));
+                for (int64_t i = 0; i < n_v; ++i) {
+                    const int64_t j = v_src_idx(i);
+                    std::memcpy(bbuf.get() + (size_t)(i * brb), bsrc + (size_t)(j * brb), (size_t)brb);
+                    std::memcpy(abuf.get() + (size_t)(i * arb), asrc + (size_t)(j * arb), (size_t)arb);
+                }
+                RAD_TRY(add_raw(pfx + ".linear_attn.in_proj_b.weight",
+                                bs->ggml, bs->rad_dtype, { n_v, bs->shape[1] },
+                                std::move(bbuf), n_v * brb));
+                RAD_TRY(add_raw(pfx + ".linear_attn.in_proj_a.weight",
+                                as->ggml, as->rad_dtype, { n_v, as->shape[1] },
+                                std::move(abuf), n_v * arb));
+            }
+
+            /* ssm_a = -exp(A_log) (reordered) -> A_log = log(-ssm_a) (grouped). */
+            if (const SrcTensor* sa = find(fmt("blk.%lld.ssm_a", (long long)l))) {
+                if (sa->numel() != n_v) return RAD_E_SHAPE;
+                std::vector<float> a3((size_t)n_v), alog((size_t)n_v);
+                RAD_TRY(piece_f32(*sa, 0, n_v, a3.data()));
+                for (int64_t i = 0; i < n_v; ++i) {
+                    const float val = -a3[(size_t)v_src_idx(i)];
+                    alog[(size_t)i] = std::log(val > 0.0f ? val : 1e-30f);
+                }
+                RAD_TRY(add_f32(pfx + ".linear_attn.A_log", { n_v }, std::move(alog)));
+            }
+
+            /* ssm_dt.bias (reordered) -> dt_bias (grouped). */
+            if (const SrcTensor* dt = find(fmt("blk.%lld.ssm_dt.bias", (long long)l))) {
+                if (dt->numel() != n_v) return RAD_E_SHAPE;
+                std::vector<float> d3((size_t)n_v), out_d((size_t)n_v);
+                RAD_TRY(piece_f32(*dt, 0, n_v, d3.data()));
+                for (int64_t i = 0; i < n_v; ++i) out_d[(size_t)i] = d3[(size_t)v_src_idx(i)];
+                RAD_TRY(add_f32(pfx + ".linear_attn.dt_bias", { n_v }, std::move(out_d)));
+            }
+
+            /* ssm_conv1d [conv_dim, conv_w]: Q/K unchanged, V channels un-reordered. */
+            if (const SrcTensor* cv = find(fmt("blk.%lld.ssm_conv1d.weight", (long long)l))) {
+                if (cv->shape.size() != 2 || cv->shape[0] != conv_dim) return RAD_E_SHAPE;
+                const int64_t cw = cv->shape[1];
+                std::vector<float> c3((size_t)(conv_dim * cw)), out_c((size_t)(conv_dim * cw));
+                RAD_TRY(piece_f32(*cv, 0, conv_dim * cw, c3.data()));
+                std::memcpy(out_c.data(), c3.data(), (size_t)(2 * k_dim * cw) * sizeof(float));
+                for (int64_t i = 0; i < n_v; ++i) {
+                    const int64_t j = v_src_idx(i);
+                    std::memcpy(out_c.data() + (size_t)((2 * k_dim + i * hd_v) * cw),
+                                c3.data() + (size_t)((2 * k_dim + j * hd_v) * cw),
+                                (size_t)(hd_v * cw) * sizeof(float));
+                }
+                RAD_TRY(add_f32(pfx + ".linear_attn.conv1d.weight", { conv_dim, cw }, std::move(out_c)));
+            }
+        }
+
+        /* MoE (router, shared expert, separate stacked routed experts). */
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.ffn_gate_inp.weight", (long long)l)),
+                             pfx + ".mlp.gate.weight"));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.ffn_gate_inp_shexp.weight", (long long)l)),
+                             pfx + ".mlp.shared_expert_gate.weight", { 1, emb }));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.ffn_gate_shexp.weight", (long long)l)),
+                             pfx + ".mlp.shared_expert.gate_proj.weight"));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.ffn_up_shexp.weight", (long long)l)),
+                             pfx + ".mlp.shared_expert.up_proj.weight"));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.ffn_down_shexp.weight", (long long)l)),
+                             pfx + ".mlp.shared_expert.down_proj.weight"));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.ffn_gate_exps.weight", (long long)l)),
+                             pfx + ".mlp.experts.gate_proj"));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.ffn_up_exps.weight", (long long)l)),
+                             pfx + ".mlp.experts.up_proj"));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.ffn_down_exps.weight", (long long)l)),
+                             pfx + ".mlp.experts.down_proj"));
+        return RAD_OK;
+    };
+
+    for (int64_t l = 0; l < n_layer; ++l)
+        RAD_TRY(map_block(l, fmt("model.language_model.layers.%lld", (long long)l)));
+
+    if (nextn > 0) {
+        const int64_t ml = n_layer;
+        RAD_TRY(map_block(ml, "mtp.layers.0"));
+        RAD_TRY(add_norm_sub1(fmt("blk.%lld.nextn.enorm.weight", (long long)ml),
+                              "mtp.pre_fc_norm_embedding.weight"));
+        RAD_TRY(add_norm_sub1(fmt("blk.%lld.nextn.hnorm.weight", (long long)ml),
+                              "mtp.pre_fc_norm_hidden.weight"));
+        RAD_TRY(add_norm_sub1(fmt("blk.%lld.nextn.hc_head_norm.weight", (long long)ml),
+                              "mtp.hyper_connection_mixer.hc_norm.weight"));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.nextn.hc_head_down.weight", (long long)ml)),
+                             "mtp.hyper_connection_mixer.input_mix_weight_down.weight"));
+        RAD_TRY(alias_tensor(find(fmt("blk.%lld.nextn.hc_head_up.weight", (long long)ml)),
+                             "mtp.hyper_connection_mixer.input_mix_weight_up.weight"));
+        /* nextn.eh_proj [emb, 2*emb] = cat([fc_embedding, fc_hidden], dim=1). */
+        if (const SrcTensor* eh = find(fmt("blk.%lld.nextn.eh_proj.weight", (long long)ml))) {
+            if (eh->shape.size() != 2 || eh->shape[0] != emb || eh->shape[1] != 2 * emb ||
+                eh->bytes % emb != 0)
+                return RAD_E_SHAPE;
+            const int64_t rb = eh->bytes / emb;
+            if (rb % 2 != 0) return RAD_E_SHAPE;
+            const int64_t hb = rb / 2;
+            auto ebuf = std::make_unique<uint8_t[]>((size_t)(emb * hb));
+            auto hbuf = std::make_unique<uint8_t[]>((size_t)(emb * hb));
+            const uint8_t* src = (const uint8_t*)eh->data;
+            for (int64_t r = 0; r < emb; ++r) {
+                std::memcpy(ebuf.get() + (size_t)(r * hb), src + (size_t)(r * rb), (size_t)hb);
+                std::memcpy(hbuf.get() + (size_t)(r * hb), src + (size_t)(r * rb + hb), (size_t)hb);
+            }
+            RAD_TRY(add_raw("mtp.fc_embedding.weight", eh->ggml, eh->rad_dtype, { emb, emb },
+                            std::move(ebuf), emb * hb));
+            RAD_TRY(add_raw("mtp.fc_hidden.weight", eh->ggml, eh->rad_dtype, { emb, emb },
+                            std::move(hbuf), emb * hb));
+        }
+    }
+
     return RAD_OK;
 }
 

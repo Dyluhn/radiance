@@ -2491,7 +2491,8 @@ int Engine::plan() {
         if (!broker_ && !cfg_.card_headroom_mib.empty() && cfg_.placement == "expert_tiered") {
             for (size_t i = 0; i < facts.size(); ++i) {
                 const int64_t spare = vram_budget_rank_spare_mib(cfg_, facts, i);
-                const int64_t cap = (facts[i].statics + expert_vram_floor(wfs[i], 0)) / kMiB;
+                const int64_t cap =
+                    (facts[i].statics + expert_vram_floor(wfs[i], 0) + kMiB - 1) / kMiB;
                 const int64_t add = std::min(spare,
                     std::max<int64_t>(cap - rank_cfg_[i].vram_weights_mib, 0));
                 if (add <= 0) continue;

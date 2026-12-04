@@ -1088,7 +1088,37 @@ int main(int argc, char** argv) {
         CkptWeight cw;
         std::string why;
         const int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
-        if (rc == RAD_E_NOTFOUND) return rc;
+        if (rc == RAD_E_NOTFOUND) {
+            /* Pre-quantized self-contained checkpoint (e.g. EXL3-V3 safetensors with .trellis/.suh/.svh
+             * and no BF16 .weight): ask a matching recipe quantizer if it can resolve the weight and its
+             * logical [rows, cols] directly from its own src= directory. */
+            const RecipeRule* r = recipe.match(name);
+            if (r && r->quantizer != kImportRule && by_rule.count(r)) {
+                Logical L;
+                L.rule = by_rule[r];
+                L.src.name = name;
+                L.src.rank = 2;
+                RadQuantWeight qw{};
+                qw.name = name.c_str();
+                qw.rank = 2;
+                const int st = L.rule->q->encoding(L.rule->params.data(), (int)L.rule->params.size(),
+                                                   &qw, &L.enc);
+                if (st == RAD_OK && rad_enc_valid(&L.enc) && rad_enc_is(&L.enc, "exl3i") &&
+                    L.enc.n_planes >= 4) {
+                    const int64_t rows = L.enc.plane[1].extent[0] * 16;
+                    const int64_t cols = L.enc.plane[0].block[1];
+                    L.src.shape[0] = rows;
+                    L.src.shape[1] = cols;
+                    L.src.rows = rows;
+                    L.src.cols = cols;
+                    L.status = RAD_OK;
+                    auto ins = logical.emplace(name, std::move(L)).first;
+                    *out = &ins->second;
+                    return RAD_OK;
+                }
+            }
+            return rc;
+        }
         Logical L;
         L.src = std::move(cw);
         const RecipeRule* r = rc < 0 ? nullptr : recipe.match(name);
@@ -1911,14 +1941,16 @@ int main(int argc, char** argv) {
         /* Error is measured through the decoder readers use: the core's for plain and affine, the
          * quantiser's hook for its own scheme (core/format/encoding.h). Quantiser decoders need
          * not be reentrant, so those rows are decoded in one call. */
-        bool core_decodes = !no_error;   /* --no-error: io.band returns at once, L.err unset */
+        bool core_decodes = !no_error && !L.src.pieces.empty();
         const bool own_scheme = !rad_enc_is(&L.enc, "plain") && !rad_enc_is(&L.enc, "affine");
         std::vector<float> dec;
         double num = 0, den = 0, num_i = 0, den_i = 0;
         QuantIo io;
-        io.read = [&](int64_t r0, int64_t n, float* out, std::string* why) {
-            return rows_f32(L.src, r0, n, out, why);
-        };
+        if (!L.src.pieces.empty()) {
+            io.read = [&](int64_t r0, int64_t n, float* out, std::string* why) {
+                return rows_f32(L.src, r0, n, out, why);
+            };
+        }
         io.write = [&](int k, int64_t off, const void* data, int64_t bytes) {
             return w.write_plane(idx, k, off, data, bytes);
         };

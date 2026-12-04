@@ -23,7 +23,9 @@ static inline int64_t exl3i_moe_unit_bytes(int64_t T, int64_t n_expert, int64_t 
 /* rows a unit: the decode form (one 16-row tile a workgroup, rows rotated in the workgroup) up to EXL3I_MOE_DEC_TOK
  * tokens a pass -- a run is at most the pass's tokens --, the prefill form (EXL3I_MOE_MT tiles, a prep dispatch) past it */
 #define EXL3I_MOE_DEC_TOK 16
+#ifndef EXL3I_MOE_MT
 #define EXL3I_MOE_MT 4
+#endif
 static inline int exl3i_moe_rw(int64_t T, int64_t top_k) {
     return (T + top_k - 1) / top_k <= EXL3I_MOE_DEC_TOK ? 16 : 16 * EXL3I_MOE_MT;
 }
@@ -31,15 +33,18 @@ static inline int exl3i_moe_rw(int64_t T, int64_t top_k) {
 typedef struct Exl3iMoe {
     Exl3iGemm q;         /* g.cls[c]: class c's tables (codes = the records, tiles k-major); g.xr the rotated rows */
     int32_t*  units;     /* the unit table (scratch) */
-    int32_t   gate_up;   /* 1 gate_up (two matrices a workgroup, h out), 0 down */
-    int32_t   rw;        /* rows a unit: 16 (decode form) or 16 EXL3I_MOE_MT (prefill form) */
+    int32_t   gate_up;   /* 1 gate_up (two matrices a workgroup, h out), 2 up (one matrix, token gather, relu2/none, h out), 0 down */
+    int32_t   rw;        /* rows a unit: 16 (decode / low-density form) or 16 EXL3I_MOE_MT (prefill form) */
     int32_t   max_units; /* grid.y */
     int32_t   rot;       /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
+    int32_t   prep;      /* 1: rotate via exl3i_moe_prep_kernel before GEMM; 0: rotate inside GEMM (small decode) */
+    int32_t   chain;     /* 1: emit r4dchain chained decode kernels (RadKernelChainFn) */
 } Exl3iMoe;
 
-/* The launch (mad, the one codebook; exl3i_moe_mad.hip): the units kernel, the prep kernel (prefill form), the GEMM.
+/* The launches (mad: exl3i_moe_mad.hip, gf2: exl3i_moe_gf2.hip): units kernel, prep kernel (prefill form), GEMM.
  * RAD_OK or a negative RAD_E_*; never allocates or synchronises. */
 int exl3i_launch_moe_mad(const Exl3iMoe* a, void* stream);
+int exl3i_launch_moe_gf2(const Exl3iMoe* a, void* stream);
 
 #ifdef __cplusplus
 }  /* extern "C" */

@@ -586,7 +586,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* bf16 experts are also split whole per rank: a slice of a bf16 expert is two row ranges
          * and a column range, which the file tier cannot read as one run, and a bf16 model is
          * served to calibrate and compare, not for decode speed. */
-        if (g.world > 1 && (mc.calib || mc.expert_bf16)) {
+        if (g.world > 1 && (mc.calib || mc.expert_bf16 || mc.expert_exl3i || mc.expert_ggml)) {
             int s;
             int64_t per = 0;
             if ((s = divide_or_fail(mc.n_expert_all, g.world, "expert_count", &per)) < 0) return s;
@@ -595,7 +595,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             mc.expert_base = (int64_t)g.rank * per;
             rad_note(b, "%s: rank %d owns experts [%lld, %lld) of %lld whole.",
                      mc.calib ? "calibration (each expert's Hessian is over its whole width)"
-                              : "bf16 experts", g.rank,
+                              : (mc.expert_exl3i ? "exl3i experts"
+                                                 : (mc.expert_ggml ? "ggml experts" : "bf16 experts")),
+                     g.rank,
                      (long long)mc.expert_base, (long long)(mc.expert_base + mc.n_expert),
                      (long long)mc.n_expert_all);
         } else if (g.world > 1) {
@@ -812,6 +814,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             break;
         }
     }
+    if (m.moecfg.expert_ggml && !m.trunk_i8) {
+        g.w_bf16 = true;
+        m.hccfg.quant = 0;
+    }
 
     /* ---- buffers. */
     const int64_t q_dim    = g.q_dim();
@@ -880,7 +886,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * ones do not: under them the connections keep E4M3 codes, as for unrotated experts. */
     const bool exp8 = m.moecfg.expert_rot && !m.moecfg.expert_w5 && !m.moecfg.expert_w6 &&
                       (!m.moecfg.expert_nl || m.moecfg.expert_g64);
-    m.hccfg.codes_i8 = (m.trunk_i8 && (exp8 || m.moecfg.expert_bf16)) ? 1 : 0;
+    m.hccfg.codes_i8 = (m.trunk_i8 && (exp8 || m.moecfg.expert_bf16 || m.moecfg.expert_exl3i || m.moecfg.expert_ggml)) ? 1 : 0;
     m.a_x.q8_fed     = m.hccfg.codes_i8 != 0;
     m.arm8           = m.hccfg.codes_i8 != 0 && exp8;
     /* A rotated trunk and the routed experts read one pair: the connections write the block
@@ -1060,8 +1066,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           nm.ckpt("model.language_model.embed_tokens.weight")));
     RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
                               nm.ckpt("model.language_model.embed_tokens.weight")));
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    RadEncoding tok_enc{};
+    const char* tok_ggml = weight_enc(b, nm.f("token_embd.weight"), &tok_enc)
+                               ? ggml_type_of(tok_enc) : nullptr;
+    m.w_tok = decl_w(b, nm.f("token_embd.weight"),
+                     tok_ggml ? ggml_codes_dtype(tok_enc) : (uint32_t)RAD_BF16,
+                     {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     m.w_lm_head = decl_w(b, nm.f("output.weight"),
                          weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
                          {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
@@ -1074,12 +1084,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_lm_head, g.vocab_off, g.vocab_off + g.n_vocab));
     }
 
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
-                                  RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                  RAD_INT("vocab_offset", g.vocab_off)),
-                       RAD_WEIGHTS(m.w_tok)),
-                   {}, {m.a_x.x});
+    if (tok_ggml)
+        m.op_embed = rw(b, RAD_OP(b, "embed_lookup_ggml",
+                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
+                                      RAD_INT("n_vocab", g.n_vocab), RAD_STR("type", tok_ggml),
+                                      RAD_STR("dtype", g.dtype),
+                                      RAD_INT("vocab_offset", g.vocab_off)),
+                           RAD_WEIGHTS(m.w_tok)),
+                       {}, {m.a_x.x});
+    else
+        m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
+                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
+                                      RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                      RAD_INT("vocab_offset", g.vocab_off)),
+                           RAD_WEIGHTS(m.w_tok)),
+                       {}, {m.a_x.x});
     /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). */
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, g.n_embd, m.a_x.x));
@@ -1178,11 +1197,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             /* The dilation is the n-gram size (`conv_dilation = config.ngram_size` in the
              * reference), not a separate key and not 1. */
             pc.dilation   = pc.ngram;
-            pc.rows       = ngram_table_rows(
-                meta_int2(meta, "qwen4exp.ngram_vocab_size_base", "ngram_vocab_size_base", 0),
-                pc.heads,
-                meta_int2(meta, "qwen4exp.make_ngram_vocab_size_divisible_by",
-                          "make_ngram_vocab_size_divisible_by", 1));
+            const int64_t ple_rows_meta = meta_int2(meta, "qwen4exp.ple_rows", "ple_rows", 0);
+            pc.rows       = ple_rows_meta > 0
+                                ? ple_rows_meta
+                                : ngram_table_rows(
+                                      meta_int2(meta, "qwen4exp.ngram_vocab_size_base",
+                                                "ngram_vocab_size_base", 0),
+                                      pc.heads,
+                                      meta_int2(meta, "qwen4exp.make_ngram_vocab_size_divisible_by",
+                                                "make_ngram_vocab_size_divisible_by", 1));
 
             PleLayer::Wire pw{};
             pw.h = m.b_h;
@@ -1445,12 +1468,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                         RAD_NOWEIGHTS),
                     {m.a_x.x}, {m.b_hout});
-    m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
-                                   RAD_STR("dtype", g.dtype)),
-                        RAD_WEIGHTS(m.w_lm_head)),
-                    {m.b_hout}, {m.b_logits});
+    {
+        RadEncoding lm_enc{};
+        const char* lm_ggml = weight_enc(b, nm.f("output.weight"), &lm_enc)
+                                  ? ggml_type_of(lm_enc) : nullptr;
+        if (lm_ggml)
+            m.op_logits = rw(b, RAD_OP(b, "logits_gemm_ggml",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                           RAD_INT("n_vocab", g.n_vocab),
+                                           RAD_INT("n_embd", g.n_embd), RAD_STR("type", lm_ggml),
+                                           RAD_STR("dtype", g.dtype)),
+                                RAD_WEIGHTS(m.w_lm_head)),
+                            {m.b_hout}, {m.b_logits});
+        else
+            m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                           RAD_INT("n_vocab", g.n_vocab),
+                                           RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
+                                RAD_WEIGHTS(m.w_lm_head)),
+                            {m.b_hout}, {m.b_logits});
+    }
     if (!m.op_embed || !m.op_gather || !m.op_logits) return RAD_E_INVAL;
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h).
@@ -2021,7 +2058,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
         has_full_attention = true;
     }
     if (!has_full_attention) return 1 | sel;
-    if (m.g.head_dim != 256 || (m.g.gqa() != 6 && m.g.gqa() != 12) || !m.kv_full ||
+    if (m.g.head_dim != 256 || (m.g.gqa() != 6 && m.g.gqa() != 8 && m.g.gqa() != 12) || !m.kv_full ||
         !used_max_h || !batch->kv || batch->n_kv_groups <= 0)
         return 0;
 
@@ -2077,14 +2114,34 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 
 }  /* namespace qwen4exp_fp8 */
 
+#ifndef QWEN4EXP_QUANT
+#define QWEN4EXP_QUANT ""
+#endif
+#ifndef QWEN4EXP_PLUGIN
+#define QWEN4EXP_PLUGIN "qwen4exp_fp8"
+#endif
+
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(qwen4exp_fp8)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
-RAD_ARCH_PLUGIN(qwen4exp_fp8, "qwen4exp", "", "0.1.0",
-                "Qwen4-Exp (Qwen3.8-Flash-Next): hybrid Gated DeltaNet / gated attention, a gated "
-                "residual four streams wide and 512 routed experts, from a dense bf16 checkpoint "
-                "quantised ahead of time by a recipe")
+extern "C" const char* rad_arch_id(void) { return "qwen4exp"; }
+extern "C" const char* rad_arch_quant(void) { return QWEN4EXP_QUANT; }
+extern "C" int rad_arch_declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* c) {
+    return qwen4exp_fp8::declare(b, m, c);
+}
+extern "C" void rad_arch_step(struct RadCtx* c, const struct RadBatch* batch) {
+    qwen4exp_fp8::step(c, batch);
+}
+extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
+extern "C" uint64_t rad_plugin_abi_layout(void) { return rad_abi_layout(); }
+extern "C" const RadPluginInfo* rad_plugin_info(void) {
+    static const RadPluginInfo info = {
+        RAD_PLUGIN_ARCH, QWEN4EXP_PLUGIN, "0.1.0",
+        "Qwen4-Exp (Qwen3.8-Flash-Next / Qwen4-35B-A3B): hybrid Gated DeltaNet / gated "
+        "attention, gated residual four streams wide and routed MoE", "" };
+    return &info;
+}
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
                                       const int32_t* used_max_h) {
     return qwen4exp_fp8::pass_key(c, batch, used_max_h);

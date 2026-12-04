@@ -114,7 +114,7 @@ static const RadConstraint c_embed_exl3i[] = {
  * implemented), f16 rows; the output width in 128s (gate_up: N / 2). */
 static const RadConstraint c_moe_gu[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad gf2"),
     RAD_CEQ("a_rot", 0),
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 256),
@@ -124,13 +124,22 @@ static const RadConstraint c_moe_gu[] = {
 #define N_MOE_GU (int)(sizeof c_moe_gu / sizeof c_moe_gu[0])
 static const RadConstraint c_moe_dn[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mad"),
+    RAD_CIN("codebook", "mad gf2"),
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 128),
     RAD_CGE("n_expert", 1),
     RAD_CGE("top_k", 1),
 };
 #define N_MOE_DN (int)(sizeof c_moe_dn / sizeof c_moe_dn[0])
+static const RadConstraint c_moe_up[] = {
+    RAD_CGE("M", 1),
+    RAD_CIN("codebook", "mad gf2"),
+    RAD_CDIV("K", 128),
+    RAD_CDIV("N", 128),
+    RAD_CGE("n_expert", 1),
+    RAD_CGE("top_k", 1),
+};
+#define N_MOE_UP (int)(sizeof c_moe_up / sizeof c_moe_up[0])
 
 /* rows 0 .. 3 are the dense, quant and rerank rows above; 4 .. 7 the embedding gathers (embed_tq and embed_exl3i, device
  * then host) */
@@ -283,6 +292,26 @@ static const RadKernelInfo k_rows[] = {
         .constraints = c_moe_dn, .n_constraints = N_MOE_DN,
         .launch = exl3i_moe_ref_down, .opd_shape = exl3i_moe_dn_shape,
     },
+    {
+        .name = "exl3i_moe_up", .op = EXL3I_OP_MOE_UP, .family = "moe",
+        .computes = "routed experts' non-gated up over exl3i records: token gather x suh rotated, trellis decode in "
+                    "registers (mad or gf2), f16 WMMA, output rotation x svh, relu2 or none -> f16, optional h_rot by dn_suh",
+        .shape = "any M; K % 128, N % 128; experts whole, one geometry, two parity tables or one; rates 0.125 .. 8",
+        .dtypes = "exl3i (the rate in the dtype slot, codebook= mad | gf2); a f16 or bf16; h f16",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_moe_up, .n_constraints = N_MOE_UP,
+        .launch = exl3i_moe_up_launch, .scratch = exl3i_moe_up_scratch,
+        .layout = exl3i_moe_up_layout, .relayout = exl3i_moe_up_relayout, .opd_shape = exl3i_moe_up_shape,
+        .unrelayout = exl3i_moe_up_unrelayout,
+    },
+    {
+        .name = "ref_moe_exl3i_up", .op = EXL3I_OP_MOE_UP, .family = "moe",
+        .computes = "the host reference (moe_ref.c): include/exl3i_moe_abi.h step for step, the oracle's decode",
+        .shape = "as the device row", .dtypes = "the container's planes (record u32, scales f16)",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_moe_up, .n_constraints = N_MOE_UP,
+        .launch = exl3i_moe_ref_up, .opd_shape = exl3i_moe_up_shape,
+    },
 };
 
 #ifndef EXL3I_BUILD_TARGET
@@ -304,32 +333,36 @@ uint32_t             rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 const RadPluginInfo* rad_plugin_info(void) { return &k_info; }
 
-int                rad_kernel_schema_count(void) { return exl3i_schema_count() + 3 + exl3i_moe_schema_count(); }
+int                rad_kernel_schema_count(void) { return exl3i_schema_count() + 4 + exl3i_moe_schema_count(); }
 const RadOpSchema* rad_kernel_schema_at(int i) {
     const int n = exl3i_schema_count();
     if (i < n) return exl3i_schema_at(i);
     if (i == n) return exl3i_rerank_schema();
     if (i == n + 1) return embed_tq_schema();
     if (i == n + 2) return embed_exl3i_schema();
-    return exl3i_moe_schema_at(i - n - 3);
+    if (i == n + 3) return exl3i_moe_up_schema();
+    return exl3i_moe_schema_at(i - n - 4);
 }
 int                rad_kernel_count(void) { return (int)(sizeof k_rows / sizeof k_rows[0]); }
 const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_count() ? &k_rows[i] : 0; }
 
 /* Concurrent (the engine may start the row's dispatch before the one before it finishes): the dense rows and the
- * two device MoE rows, whose kernels pass the same audit -- the units kernel writes its scratch and zeroes the y
- * rows no run owns (exl3i_moe.hip.h:49-83), the decode and prefill rotations write the scratch's rotated rows
- * (:94-149), and the GEMM's epilogue writes only its y block (exl3r4d_common.hip.h:370-547); no atomics, no
- * __device__ state, nothing kept between launches (moe.c's head: "a prep kernel and the GEMM, no counters").
- * NOT concurrent: the embedding gathers (rows 4-7, the file's head note) and the host reference rows -- their
- * ordering is structural and the references are host code. */
+ * device MoE rows (gate_up, down, up). */
 int rad_kernel_concurrent(int i) {
-    const int moe0 = EXL3I_N_DENSE_ROWS + 4;   /* the embed rows' end: exl3i_moe_gate_up, then _down */
-    return i >= 0 && (i < EXL3I_N_DENSE_ROWS || i == moe0 || i == moe0 + 1);
+    const int moe0 = EXL3I_N_DENSE_ROWS + 4;   /* 8: gate_up, 9: down, 10-11: ref, 12: up, 13: ref_up */
+    return i >= 0 && (i < EXL3I_N_DENSE_ROWS || i == moe0 || i == moe0 + 1 || i == moe0 + 4);
 }
 
-/* the host rows of the two embedding gathers (rows 5 and 7) and of the routed-expert ops (10 and 11) are their
+/* Chained: only the tiny 1..9-block exl3i_moe_units_kernel chains (zero CU starvation); wide
+ * exl3i_moe_gemm_dec_kernel / pf_kernel stay unchained (aql.cpp checks "r4dchain" per kernel symbol). */
+int rad_kernel_chain(int i) {
+    const int moe0 = EXL3I_N_DENSE_ROWS + 4;
+    return (i == moe0 || i == moe0 + 1 || i == moe0 + 4) ? 2 : 0;
+}
+
+/* the host rows of the two embedding gathers (rows 5 and 7) and of the routed-expert ops (10, 11 and 13) are their
  * references; every other row serves */
 int rad_kernel_reference(int i) {
-    return i == EXL3I_N_DENSE_ROWS + 1 || i == EXL3I_N_DENSE_ROWS + 3 || i == EXL3I_N_DENSE_ROWS + 6 || i == EXL3I_N_DENSE_ROWS + 7;
+    return i == EXL3I_N_DENSE_ROWS + 1 || i == EXL3I_N_DENSE_ROWS + 3 || i == EXL3I_N_DENSE_ROWS + 6 ||
+           i == EXL3I_N_DENSE_ROWS + 7 || i == EXL3I_N_DENSE_ROWS + 9;
 }

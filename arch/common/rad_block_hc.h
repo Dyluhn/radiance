@@ -137,6 +137,7 @@ struct HyperConn {
         int64_t rows = 0;                                      /* one pass of the block, at most */
     };
     GatherSrc  gsrc{};
+    rad_op     op_gather_write = 0;
     rad_op     op_ar_gather_write = 0, op_ar_gather_write6 = 0;
     int64_t    gather_rows = 0, gather_rows6 = 0;
 
@@ -154,7 +155,8 @@ struct HyperConn {
      * one, so together they take every message. */
     int ar_take() const { return op_ar_write6 ? kArOutBoth : kArOutExact; }
     bool takes_gather(int64_t T) const {
-        return takes_ar(T) && gather_taken(g, T, gather_rows, gather_rows6);
+        return (g.world == 1 ? op_gather_write != 0 : takes_ar(T)) &&
+               gather_taken(g, T, gather_rows, gather_rows6);
     }
 
     /* `name` is the declared prefix -- "blk.7.attn_hc" -- and `src` the checkpoint side. */
@@ -338,7 +340,29 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
 }
 
 inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
-    if (!op_ar_write || src.top_k <= 0 || !src.ye || !src.ew || !src.sorted) return RAD_OK;
+    if (src.top_k <= 0 || !src.ye || !src.ew || !src.sorted) return RAD_OK;
+    if (g.world == 1) {
+        if (!op_write) return RAD_OK;
+        const bool shared = src.sh && src.sg;
+        gsrc = src;
+        int64_t rows = src.rows < 64 ? src.rows : 64;
+        if (rows < 1) return RAD_OK;
+        const rad_buf rd[7] = { src.ye, src.ew, src.sorted, w.inj, w.h, src.sh, src.sg };
+        const rad_buf wr[1] = { w.h };
+        op_gather_write = RAD_OP(b, "gather_hc_write",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                            RAD_INT("hc", c.hc), RAD_INT("top_k", src.top_k),
+                                            RAD_STR("dtype", g.dtype),
+                                            RAD_STR("act", shared ? "sigmoid" : "none")),
+                                 RAD_NOWEIGHTS);
+        if (op_gather_write) {
+            RAD_ARCH_TRY(rad_op_reads (b, op_gather_write, rd, shared ? 7 : 5));
+            RAD_ARCH_TRY(rad_op_writes(b, op_gather_write, wr, 1));
+            gather_rows = rows;
+        }
+        return RAD_OK;
+    }
+    if (!op_ar_write) return RAD_OK;
     /* Two or four ranks. At four only the exact form exists (op_ar_write6 is 0). Other widths keep
      * the block's own gather and both bounds stay 0. */
     if (g.world != 2 && g.world != 4) return RAD_OK;
@@ -519,6 +543,16 @@ inline void HyperConn::write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) co
     if (takes_gather(T)) {
         const int64_t k = gsrc.top_k;
         const bool shared = gsrc.sh && gsrc.sg;
+        if (g.world == 1) {
+            RAD_ISSUE_N(c_, op_gather_write, rows,
+                        brows(gsrc.ye, rows * k), brow_slice(gsrc.ew, r0, rows, k),
+                        brows(gsrc.sorted, rows * k),
+                        shared ? brow_slice(gsrc.sh, r0, rows, g.n_embd) : RAD_NONE,
+                        shared ? brow_slice(gsrc.sg, r0, rows, 1) : RAD_NONE,
+                        brow_slice(w.inj, r0, rows, c.hc),
+                        brow_slice(w.h, r0, rows, hn()));
+            return;
+        }
         const rad_op op = ar_exact_write_takes(g, T) ? op_ar_gather_write : op_ar_gather_write6;
         RAD_ISSUE_N(c_, op, rows,
                     brows(gsrc.ye, rows * k), brow_slice(gsrc.ew, r0, rows, k),

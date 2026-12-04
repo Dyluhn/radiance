@@ -451,12 +451,13 @@ struct ReadRing {
     size_t         sq_sz = 0, cq_sz = 0, sqe_sz = 0;
     int            err      = 0;     /* errno from a failed init(), for ring_refusal() */
 
-    /* SINGLE_ISSUER and DEFER_TASKRUN: the ring is thread-local, and its thread only waits for
-     * batches it has just submitted, so completions run when it asks for them. */
+    /* Plain io_uring ring (flags = 0): omitting IORING_SETUP_DEFER_TASKRUN lets io-wq workers
+     * run O_DIRECT random reads concurrently across NVMe queues instead of serializing task_work
+     * on the issuing thread (2.5x-3.7x faster on both btrfs and ext4), and works on kernels < 6.1. */
     bool init() {
         io_uring_params p;
         std::memset(&p, 0, sizeof p);
-        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+        p.flags = 0;
         const long r = syscall(__NR_io_uring_setup, kEntries, &p);
         /* Sync-read mode keeps one span at a time. */
         if (r < 0) { err = errno; entries = 1; return false; }

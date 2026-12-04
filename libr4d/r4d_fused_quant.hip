@@ -933,23 +933,23 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     // One wave per group, capped at r4d_act_threads' width. The width does not affect the numerics:
     // there is no cross-row reduction and the rotation is wave-local (r4d_fwht.h).
     const int thr = std::min(nkb, r4d_act_threads(M, n) / (int)kWave) * (int)kWave;
-    const bool ch = chain && rot && M <= (wide ? 64 : 64 * 16);
+    const bool ch = chain && M <= (wide ? 64 : 64 * 16);
 #define R4D_GQ_K(K_)                                                                            \
     emit_rc = R4D_EMIT(stream, K_, dim3((uint32_t)M), dim3(thr),                                 \
                        0, (const uint16_t*)gu, (uint16_t*)y, (uint8_t*)q,                      \
                        (float*)s, (uint32_t)n, (uint32_t)nkb, (uint32_t)gu_ld, (uint32_t)y_ld,  \
                        (uint32_t)q_ld, (uint32_t)s_ld)
 #define R4D_GQ_R(a, R, I, SUB) R4D_GQ_K((gated_quant_fp8_kernel<a, R, I, SUB>))
-/* The rotated forms (int8 codes or E4M3), plain or chained. */
-#define R4D_GQ_C(a, I, SUB)                                                                     \
-    do { if (ch) R4D_GQ_K((r4dchain_gated_quant<a, true, I, SUB>));                              \
-         else R4D_GQ_R(a, true, I, SUB); } while (0)
+/* The plain and rotated forms (int8 codes or E4M3), plain or chained. */
+#define R4D_GQ_C(a, R, I, SUB)                                                                  \
+    do { if (ch) R4D_GQ_K((r4dchain_gated_quant<a, R, I, SUB>));                                \
+         else R4D_GQ_R(a, R, I, SUB); } while (0)
 #define R4D_GQ(a)                                                                               \
-    do { if (wide) R4D_GQ_C(a, true, 2u);                                                       \
-         else if (rot && i8) R4D_GQ_C(a, true, 1u);                                             \
-         else if (rot) R4D_GQ_C(a, false, 1u);                                                  \
-         else if (i8) R4D_GQ_R(a, false, true, 1u);                                             \
-         else R4D_GQ_R(a, false, false, 1u); } while (0)
+    do { if (wide) R4D_GQ_C(a, true, true, 2u);                                                 \
+         else if (rot && i8) R4D_GQ_C(a, true, true, 1u);                                       \
+         else if (rot) R4D_GQ_C(a, true, false, 1u);                                            \
+         else if (i8) R4D_GQ_C(a, false, true, 1u);                                             \
+         else R4D_GQ_C(a, false, false, 1u); } while (0)
     if (mode == 0) R4D_GQ(0);
     else           R4D_GQ(1);
 #undef R4D_GQ

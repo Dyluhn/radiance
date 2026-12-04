@@ -742,6 +742,30 @@ extern "C" int r4d_fuse_ar_gather_hc_write(const RadParam* p, int n_p, uint64_t 
     }
 }
 
+extern "C" int r4d_fuse_gather_hc_write(const RadParam* p, int n_p, uint64_t present, int step,
+                                        RadFuseStep* out) {
+    (void)present;
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), k = pi(p, n_p, "top_k");
+    if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    switch (step) {
+    case 0: {
+        Step s(out, "moe_gather");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "top_k")
+         .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "act");
+        return s.wire({ 0, 1, 2, 3, 4, RAD_FUSE_TMP(0) });
+    }
+    case 1: {
+        Step s(out, "hc_write");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc")
+         .mirror(p, n_p, "dtype");
+        return s.wire({ RAD_FUSE_TMP(0), 5, 6 });
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+
 /* ==========================================================================================
  * ar_rmsnorm_quant_fp8 -- the two-rank all-reduce with the norm and the quantiser folded on.
  * (kernel: libr4d/r4d_fused_quant.hip, ar_rmsnorm_quant_fp8_kernel; shim: r4d_ar_entry.hip)
