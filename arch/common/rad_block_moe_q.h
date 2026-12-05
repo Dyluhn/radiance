@@ -1610,6 +1610,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 phi = t1 * 64;
                 wp  = phi - plo;
             }
+        } else if (!ep && g.world > 1) {
+            /* Even TP slice (e.g. EXL3-V3 F=512 -> 256 per rank): slice protected bf16 experts the same way. */
+            psh_row = RAD_SHARD_ROW;
+            psh_col = RAD_SHARD_COL;
+            pparts  = (int)gu;
         }
         w_pgu.assign((size_t)np, 0);
         w_pdn.assign((size_t)np, 0);
@@ -2007,9 +2012,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
 inline int MoeQ::declare_exl3i(RadBuilder* b, Names& nm, int l, const std::vector<int64_t>& reg) {
     const int64_t nr = n_reg;
     const bool ep = c.n_expert != c.n_expert_all;
-    if (c.ff_hi[0] > 0 || c.ff_hi4[0] > 0 || (!ep && g.world > 1)) {
-        fprintf(stderr, "radiance: layer %d's EXL3-V3 experts are served whole on their rank (expert parallel, or "
-                        "one rank); this configuration slices every expert\n", l);
+    const bool tp_slice = !ep && g.world > 1;
+    if (c.ff_hi[0] > 0 || c.ff_hi4[0] > 0) {
+        fprintf(stderr, "radiance: layer %d's EXL3-V3 experts require even TP slices or EP; "
+                        "uneven parity splits are unsupported\n", l);
         return RAD_E_UNSUPPORTED;
     }
     if (c.calib || c.expert_rot || c.expert_w4) {
@@ -2040,6 +2046,19 @@ inline int MoeQ::declare_exl3i(RadBuilder* b, Names& nm, int l, const std::vecto
             const bool rec = p == 0, per_row = std::strcmp(role, "svh") == 0;
             const int64_t rows = rec ? R / 16 : per_row ? R : 1;
             const int64_t cols = rec ? exl3i_row_words(C, xi_m[proj]) : per_row ? 1 : C;
+            int shard = RAD_SHARD_NONE;
+            int64_t rparts[2] = { 0, 0 };
+            int nrparts = 0;
+            if (tp_slice) {
+                if (proj == 0 && (rec || per_row)) {
+                    shard = RAD_SHARD_ROW;
+                    rparts[0] = rows / 2;
+                    rparts[1] = rows / 2;
+                    nrparts = 2;
+                } else if (proj == 1 && (rec || std::strcmp(role, "suh") == 0)) {
+                    shard = RAD_SHARD_COL;
+                }
+            }
             std::vector<rad_weight>& run = proj == 0 ? xi_gu[p] : xi_dn[p];
             run.clear();
             run.reserve((size_t)nr);
@@ -2051,7 +2070,8 @@ inline int MoeQ::declare_exl3i(RadBuilder* b, Names& nm, int l, const std::vecto
                     const rad_weight h =
                         decl_view(b, nm.f("blk.%d.%s.%lld.weight.%s", l, stem, ge, role), weight.c_str(), role,
                                   rec ? (uint32_t)RAD_U32 : (uint32_t)RAD_F16, {rows, cols},
-                                  RAD_ACCESS_CONDITIONAL, RAD_SHARD_NONE, grp_expert_slot(l, (int)s, proj));
+                                  RAD_ACCESS_CONDITIONAL, shard, grp_expert_slot(l, (int)s, proj),
+                                  nrparts ? rparts : nullptr, nrparts);
                     if (!h) return RAD_E_INVAL;
                     run.push_back(h);
                 }
@@ -2242,12 +2262,13 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * compute-bound at such heights, and with the arm beside it the pair ends later than the two
      * in turn. Flash-Next's 16- and 32-row verify passes on two R9700: 22.1 -> 21.9 ms and
      * 31.6 -> 30.95 ms. Below, the arm fits inside the routed GEMM's time and stays beside it. */
-    /* For EXL3-V3 (unchained routed GEMMs), keep the entire chained shared arm (shared_up -> gq_sh
-     * -> sh_down) grouped beside the chained router BEFORE the unchained EXL3 gate_up/down pair.
-     * Every shared buffer is rad_buf_concurrent, so the shared arm overlaps inside the 8-WG router
-     * with zero hardware barriers and cuts 4 -> 2 chain-domain transitions per layer (-80/step). */
-    const bool exl3i_sh_before = shared && c.expert_exl3i;
-    const bool sh_first = exl3i_sh_before || (shared && gu_trellis && rows * k >= kSharedFirstRows);
+    /* EXL3-V3 routed GEMMs now carry r4dchain, so the shared arm overlaps naturally beside them
+     * via rad_buf_concurrent without serializing exl3_GU behind shared_up -> gq_sh -> sh_down.
+     * At rows == 1 (8-WG router), keeping shared_up beside router uses idle CUs for free. */
+    const bool exl3i_sh_before = false;
+    const bool sh_first = exl3i_sh_before
+        || (shared && c.expert_exl3i && (rows == 1 || rows * k >= kSharedFirstRows))
+        || (shared && gu_trellis && rows * k >= kSharedFirstRows);
     /* The routed GEMMs' `split` (split_tok), on a pass that is the whole step. */
     const bool split_on = split_tok && r0 == 0 && rows == T;
     const RadOperand sp = split_on ? praw(split_tok, RAD_I32, 1) : RAD_NONE;

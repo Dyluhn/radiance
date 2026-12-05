@@ -14501,7 +14501,7 @@ struct ArchCases {
             qwen35moe_fp8::step, 3, {}, 0x7884200e35482416ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x500eae0208b2b7beull);
+            qwen4exp_fp8::step, 3, {}, 0xcfe82249af139d96ull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
             nullptr, 3, { "ar_hc_write" }, 0x1d3fa7c8a4fd42cbull);
@@ -14516,7 +14516,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x500eae0208b2b7beull);
+            qwen4exp_fp8::step, 3, {}, 0xcfe82249af139d96ull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -15690,7 +15690,7 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0x689ad43d29cb047bull, 0xaeb29a9c793c60d4ull },
+        { "qwen4exp_fp8", 1, 0, 0xb9ebe0ab8c426733ull, 0xbdc69cd2e4fee4d4ull },
         { "qwen4exp_fp8", 2, 0, 0xa8f1dc19222bed37ull, 0x3b5931abdde2195dull },
         { "qwen4exp_fp8", 2, 1, 0xf9f429f05272019aull, 0x7cb5889253d852cdull },
         { "qwen4exp_fp8", 4, 0, 0x6f9b062aad1102f5ull, 0x4292bbe719b32ed1ull },

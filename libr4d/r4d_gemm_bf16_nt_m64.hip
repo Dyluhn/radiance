@@ -107,28 +107,48 @@ __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
     }
   }
 
-  // Reduce one row tile at a time, so LDS is WV*SK KiB regardless of MT. Every thread in the block
-  // shares the sum (one element per thread at SK=8); the order over splits is fixed.
-  const int slot = (col_local * SK + ksplit) * 256;
-  const int nthreads = WV * SK * WAVE32;
+  if (SK == 1) {
+    // No K-splits to reduce: store each wave's 16x16 WMMA tile directly from registers (0 LDS, 0 barriers, bit-identical).
+    const int n = n0 + (lane & 15);
+    if (n < N) {
 #pragma unroll
-  for (int i = 0; i < MT; i++) {
-    __syncthreads();
+      for (int i = 0; i < MT; i++) {
+        const int m_base = (mt0 + i) * 16 + 8 * (lane >> 4);
 #pragma unroll
-    for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[i][e];   // conflict-free
-    __syncthreads();
-    for (int idx = tid; idx < WV * 256; idx += nthreads) {
-      const int col = idx >> 8, off = idx & 255;
-      float v = 0.f;
-      for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
-      const int l = off & 31;
-      const int n = (blockIdx.x * WV + col) * 16 + (l & 15);
-      const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
-      // The language's float-to-bf16 conversion on purpose; the header's f2bf rounds half away
-      // from zero.
-      if (n < N && m < M) {
-        if constexpr (std::is_same<CT, float>::value) C[(size_t)m * LDC + n] = v;   // f32 logits
-        else C[(size_t)m * LDC + n] = (__hip_bfloat16)v;
+        for (int e = 0; e < 8; e++) {
+          const int m = m_base + e;
+          if (m < M) {
+            const float v = acc[i][e];
+            if constexpr (std::is_same<CT, float>::value) C[(size_t)m * LDC + n] = v;
+            else C[(size_t)m * LDC + n] = (__hip_bfloat16)v;
+          }
+        }
+      }
+    }
+  } else {
+    // Reduce one row tile at a time, so LDS is WV*SK KiB regardless of MT. Every thread in the block
+    // shares the sum (one element per thread at SK=8); the order over splits is fixed.
+    const int slot = (col_local * SK + ksplit) * 256;
+    const int nthreads = WV * SK * WAVE32;
+#pragma unroll
+    for (int i = 0; i < MT; i++) {
+      __syncthreads();
+#pragma unroll
+      for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[i][e];   // conflict-free
+      __syncthreads();
+      for (int idx = tid; idx < WV * 256; idx += nthreads) {
+        const int col = idx >> 8, off = idx & 255;
+        float v = 0.f;
+        for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
+        const int l = off & 31;
+        const int n = (blockIdx.x * WV + col) * 16 + (l & 15);
+        const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
+        // The language's float-to-bf16 conversion on purpose; the header's f2bf rounds half away
+        // from zero.
+        if (n < N && m < M) {
+          if constexpr (std::is_same<CT, float>::value) C[(size_t)m * LDC + n] = v;   // f32 logits
+          else C[(size_t)m * LDC + n] = (__hip_bfloat16)v;
+        }
       }
     }
   }
@@ -178,7 +198,7 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
     throw std::runtime_error("r4d gemm_bf16_nt_m64: chained rows need one launch");
   const int ntiles = (N + 15) / 16;
   dim3 block(WV * SK * WAVE32);
-  size_t smem = (size_t)WV * SK * 256 * sizeof(float);
+  size_t smem = (SK == 1) ? 0u : (size_t)WV * SK * 256 * sizeof(float);
   auto Wp = (const unsigned short*)w;
   hipStream_t st = (hipStream_t)stream;
 #define LAUNCH(MT)                                                                                 \

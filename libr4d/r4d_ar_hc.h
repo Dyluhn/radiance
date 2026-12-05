@@ -10,7 +10,7 @@
 #include "r4d_gdn_wmma.h"   // f2bf / bf2f: the gated residual's own bf16 arithmetic
 
 // LDS slot table bounds: rows per block, and slots per row.
-#define R4D_ARG_ROWS  8
+#define R4D_ARG_ROWS  16
 #define R4D_ARG_SLOTS 64
 
 __device__ __forceinline__ unsigned short arg_bf16_rne(float f) {
@@ -79,6 +79,11 @@ __device__ __forceinline__ int4 r4d_ar_gather_word(const R4dArGather& G,
       gate = s_g[r];
     }
     const unsigned short* shp = G.sh + (long)row * G.sh_ld + i0;
+    int4 shv;
+    if ((((uintptr_t)shp) & 15u) == 0) {
+      shv = *reinterpret_cast<const int4*>(shp);
+      shp = reinterpret_cast<const unsigned short*>(&shv);
+    }
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       const unsigned short g = arg_bf16_rne(acc[e]);

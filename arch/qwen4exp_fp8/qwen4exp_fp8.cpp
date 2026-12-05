@@ -583,10 +583,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * the full Hessian of every expert it holds, which the packer sums (rad_arch.h,
          * calib_dir). */
         mc.n_expert_all = mc.n_expert;
-        /* bf16 experts are also split whole per rank: a slice of a bf16 expert is two row ranges
-         * and a column range, which the file tier cannot read as one run, and a bf16 model is
-         * served to calibrate and compare, not for decode speed. */
-        if (g.world > 1 && (mc.calib || mc.expert_bf16 || mc.expert_exl3i || mc.expert_ggml)) {
+        /* bf16 and ggml experts stay whole per rank; EXL3-V3 splits evenly along F whenever
+         * F / world is a whole number of 128-wide Hadamard blocks (512 -> 256 at TP=2), giving
+         * 0% rank imbalance and exact 128-WG down tiles with zero re-quantisation. */
+        const bool exl3i_tp = mc.expert_exl3i && !mc.calib && (g.n_ff_all % (128 * g.world) == 0);
+        if (g.world > 1 && (mc.calib || mc.expert_bf16 || (mc.expert_exl3i && !exl3i_tp) || mc.expert_ggml)) {
             int s;
             int64_t per = 0;
             if ((s = divide_or_fail(mc.n_expert_all, g.world, "expert_count", &per)) < 0) return s;
@@ -814,7 +815,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             break;
         }
     }
-    if (m.moecfg.expert_ggml && !m.trunk_i8) {
+    if ((m.moecfg.expert_ggml || m.moecfg.expert_exl3i) && !m.trunk_i8) {
         g.w_bf16 = true;
         m.hccfg.quant = 0;
     }

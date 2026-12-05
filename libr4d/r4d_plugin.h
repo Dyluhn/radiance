@@ -586,6 +586,7 @@ int     r4d_rad_hc_read        (const RadArgs*, RadStream);
 int64_t r4d_rad_hc_read_scratch(const RadArgs*);
 int     r4d_rad_hc_write       (const RadArgs*, RadStream);
 int     r4d_rad_gather_hc_write(const RadArgs*, RadStream);
+int64_t r4d_rad_gather_hc_write_scratch(const RadArgs*);
 
 /* -- all-reduce (r4d_ar_entry.hip) -- */
 int  r4d_rad_ar_init(const RadParam*, int, int rank, int world, void** out);

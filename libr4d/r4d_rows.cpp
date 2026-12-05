@@ -6213,7 +6213,7 @@ static const RadConstraint cArGatherHcWrite4[] = {
     C_P2P,
 };
 static const RadConstraint cGatherHcWrite[] = {
-    C_GE("M", 1), C_LE("M", 64), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8),
+    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8),
     C_IN("dtype", "bf16"), C_GE("top_k", 1), C_LE("top_k", 64),
 };
 static const RadConstraint cGatedQuantFp8[] = {
@@ -9657,11 +9657,11 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
 
 { "gather_hc_write_bf16", "gather_hc_write", "norm",
   "single-rank moe_gather folded directly into vectorized hc_write",
-  "M 1..64, n multiple of 8, hc 2..8, top_k 1..64",
+  "any M, n multiple of 8, hc 2..8, top_k 1..64",
   "bf16 throughout; byte-identical to moe_gather followed by hc_write",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cGatherHcWrite), NOTUNE,
-  nullptr, nullptr, r4d_rad_gather_hc_write, nullptr, nullptr, nullptr,
+  nullptr, nullptr, r4d_rad_gather_hc_write, r4d_rad_gather_hc_write_scratch, nullptr, nullptr,
   r4d_shape_gather_hc_write, nullptr, r4d_fuse_gather_hc_write },
 
 { "hc_project_bf16", "hc_project", "norm",
@@ -12841,7 +12841,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_qrow_tree_h512_gqa2_i8kv", "attn_qrow_tree_h512_gqa2_bf16kv",
         "attn_qrow_tree_h512_gqa4_i8kv", "attn_qrow_tree_h512_gqa4_bf16kv",
         "attn_qrow_tree_h512_gqa8_i8kv", "attn_qrow_tree_h512_gqa8_bf16kv",
-        "quant_act_i8", "quant_act_i8g",
+        "quant_act_i8", "quant_act_i8g", "embed_lookup_q_bf16",
         /* DFlash2's query and context passes: the narrow fp8 GEMMs (the gated gate_up among
          * them), the activation quantiser, the norms, the conv projection, the opening
          * convolution and the verify-height reductions */
@@ -12880,7 +12880,10 @@ extern "C" int rad_kernel_chain(int i) {
          * routed trellis GEMM at decode heights (their other forms stay plain), the computed
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
-        "hc_read_e4m3", "hc_write_bf16", "gather_hc_write_bf16", "gated_quant_fp8", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
+        "hc_read_e4m3", "hc_read_bf16", "hc_write_bf16", "gather_hc_write_bf16", "gated_quant_fp8", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
+        /* Q8_0 / IQ2_XXS decode WMMA (r4d_ggml_wmma.hip: q8w_kernel / iq2w_kernel with r4dchain;
+         * prefill tiled forms stay plain and carry no r4dchain in their symbol). */
+        "gemm_nt_ggml_qk32_gemv", "gemm_nt_ggml_qk32_tiled",
         "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */

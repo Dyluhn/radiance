@@ -17,9 +17,11 @@
 // blocks 2h, 2h+1 (68 bytes) and hands the other half its k-half words. An int8 becomes bf16 by a
 // magic-number float (2^23 + v + 128, minus 2^23 + 128), exact.
 #include "r4d.h"
+#include "r4d_chain.h"
 #include "r4d_emit.h"
 
 #include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
@@ -104,12 +106,10 @@ constexpr uint64_t kGwIq2xxsGrid[256] = {
 __device__ __forceinline__ unsigned swap16(unsigned v) {
     return (unsigned)__builtin_amdgcn_permlanex16((int)v, (int)v, 0x76543210, (int)0xfedcba98, false, false);
 }
-/* IEEE half -> float exactly (subnormals, infinities, NaN payloads), as r4d_ds41_ggml's gg_h2f. */
+/* IEEE half -> float via native gfx12 v_cvt_f32_f16 (exact on normals, subnormals, inf, NaN). */
 __device__ __forceinline__ float h2f(uint32_t h) {
-    const uint32_t s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
-    const float sub = __uint_as_float(__float_as_uint((float)m * 0x1p-24f) | s);
-    const uint32_t nb = e == 0x1fu ? (s | 0x7f800000u | (m << 13)) : (s | ((e + 112u) << 23) | (m << 13));
-    return e == 0u ? sub : __uint_as_float(nb);
+    const uint16_t bits = (uint16_t)h;
+    return __half2float(__builtin_bit_cast(__half, bits));
 }
 __device__ __forceinline__ unsigned bfi(int v) { return __float_as_uint((float)v) >> 16; }
 /* The two tables, built at compile time: 256 grid rows as 8 bf16 (8, 25, 43 are 0x4100, 0x41C8,
@@ -209,10 +209,11 @@ __device__ __forceinline__ void tile_out(float (*sP)[16][16], const v8f& acc, in
     }
 }
 
-template <int MT, int MR, typename OT>
+template <int MT, int MR, typename OT, typename CH_ = R4dUnchained>
 __global__ __launch_bounds__(KW * 32) void iq2w_kernel(const uint8_t* __restrict__ W,
         const __hip_bfloat16* __restrict__ x, long x_ld, OT* __restrict__ y, long y_ld, int M, int N, int K) {
     static_assert(MT == 1, "one 16-row token tile a launch");
+    if constexpr (CH_::on) r4d_chain_wait();
     __shared__ float sP[KW][16][16];
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
@@ -223,6 +224,7 @@ __global__ __launch_bounds__(KW * 32) void iq2w_kernel(const uint8_t* __restrict
     v8f acc = iq2w_tile<MR>(W + (size_t)(n0 + c) * (K >> 8) * 66,
                             c < M ? x + (size_t)c * x_ld : nullptr, K, wave % kw, kw, h);
     tile_out<OT>(sP, acc, wave, kw, c, h, M, [&](int r) { return y + (size_t)r * y_ld; }, n0, live);
+    if constexpr (CH_::on) r4d_chain_done();
 }
 
 /* moe_gemm_ggml over IQ2_XXS experts: block (tile, slot) takes the slot-th expert that has rows, in
@@ -292,7 +294,7 @@ __device__ __forceinline__ v4f dec8_q8(unsigned lo, unsigned hi) {   // 8 int8 (
     u4 o; o.x = bf_pair(lo, 0); o.y = bf_pair(lo, 2); o.z = bf_pair(hi, 0); o.w = bf_pair(hi, 2);
     return __builtin_bit_cast(v4f, o);
 }
-template <int MT, int MR, typename OT>
+template <int MT, int MR, typename OT, typename CH_ = R4dUnchained>
 __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict__ W,
         const __hip_bfloat16* __restrict__ x, long x_ld, OT* __restrict__ y, long y_ld, int M, int N, int K) {
     __shared__ float sP[KW][MT][16][16];
@@ -313,7 +315,9 @@ __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict_
 #define Q8W_LOAD(q) do { const uint8_t* p_ = row + (size_t)(q) * 136; \
         D0 = *(const u4a4*)(p_); D1 = *(const u4a4*)(p_ + 16); D2 = *(const u4a4*)(p_ + 32); \
         D3 = *(const u4a4*)(p_ + 48); D4 = *(const unsigned*)(p_ + 64); } while (0)
+    /* Preload first Q8_0 weight quad before the chain wait so HBM latency overlaps with the producer. */
     if (wave < nq) Q8W_LOAD(wave);
+    if constexpr (CH_::on) r4d_chain_wait();
     for (int q = wave; q < nq; q += KW) {
         const unsigned C[17] = {D0.x, D0.y, D0.z, D0.w, D1.x, D1.y, D1.z, D1.w, D2.x, D2.y, D2.z, D2.w,
                                 D3.x, D3.y, D3.z, D3.w, D4};
@@ -381,25 +385,44 @@ __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict_
         if constexpr (sizeof(OT) == 4) y[(size_t)m * y_ld + blockIdx.x * 16 + cc] = sum;
         else y[(size_t)m * y_ld + blockIdx.x * 16 + cc] = __float2bfloat16(sum);
     }
+    if constexpr (CH_::on) r4d_chain_done();
 }
 
-/* Rows in passes of 16 (one 16-row token tile a launch): the weight is read once a pass. */
+/* Q8_0 reads the weight ONCE for M <= 48 via MT=1 (1..16), MT=2 (17..32), MT=3 (33..48).
+ * IQ2_XXS runs in 16-row passes. Both support r4dchain. */
 template <typename OT>
 int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y, long y_ld, int M,
-           int N, int K, RadStream s) {
+           int N, int K, int chain, RadStream s) {
     const int tpb = iq2 ? 8 / (K / 256 >= 8 ? 8 : K / 256 >= 4 ? 4 : K / 256 >= 2 ? 2 : 1) : 1;
     const dim3 g((unsigned)((N / 16 + tpb - 1) / tpb)), b(KW * 32);
+#define GW_E(KER, MT_, MR_, CH_) R4D_EMIT(s, (KER<MT_, MR_, OT, CH_>), g, b, 0, w, xp, x_ld, yp, y_ld, Mp, N, K)
+#define GW_L(KER, MT_, MR_) (chain ? GW_E(KER, MT_, MR_, r4dchain) : GW_E(KER, MT_, MR_, R4dUnchained))
+    if (!iq2) {
+        for (int m0 = 0; m0 < M; ) {
+            const int rem = M - m0;
+            const int Mp = rem > 48 ? 48 : rem;
+            const __hip_bfloat16* xp = x + (size_t)m0 * x_ld;
+            OT* yp = y + (size_t)m0 * y_ld;
+            int rc;
+            if (Mp > 32)      rc = GW_L(q8w_kernel, 3, 8);
+            else if (Mp > 16) rc = GW_L(q8w_kernel, 2, 8);
+            else              rc = Mp == 1 ? GW_L(q8w_kernel, 1, 1) : Mp <= 2 ? GW_L(q8w_kernel, 1, 2)
+                                 : Mp <= 4 ? GW_L(q8w_kernel, 1, 4) : GW_L(q8w_kernel, 1, 8);
+            if (rc != RAD_OK) return rc;
+            m0 += Mp;
+        }
+        return RAD_OK;
+    }
     for (int m0 = 0; m0 < M; m0 += 16) {
         const int Mp = M - m0 < 16 ? M - m0 : 16;
         const __hip_bfloat16* xp = x + (size_t)m0 * x_ld;
         OT* yp = y + (size_t)m0 * y_ld;
-        int rc;
-#define GW_L(KER, MR) R4D_EMIT(s, (KER<1, MR, OT>), g, b, 0, w, xp, x_ld, yp, y_ld, Mp, N, K)
-        if (iq2) rc = Mp == 1 ? GW_L(iq2w_kernel, 1) : Mp <= 2 ? GW_L(iq2w_kernel, 2) : Mp <= 4 ? GW_L(iq2w_kernel, 4) : GW_L(iq2w_kernel, 8);
-        else     rc = Mp == 1 ? GW_L(q8w_kernel, 1) : Mp <= 2 ? GW_L(q8w_kernel, 2) : Mp <= 4 ? GW_L(q8w_kernel, 4) : GW_L(q8w_kernel, 8);
-#undef GW_L
+        const int rc = Mp == 1 ? GW_L(iq2w_kernel, 1, 1) : Mp <= 2 ? GW_L(iq2w_kernel, 1, 2)
+                     : Mp <= 4 ? GW_L(iq2w_kernel, 1, 4) : GW_L(iq2w_kernel, 1, 8);
         if (rc != RAD_OK) return rc;
     }
+#undef GW_L
+#undef GW_E
     return RAD_OK;
 }
 }  // namespace
@@ -407,14 +430,14 @@ int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y,
 /* 1 when the shape is not served here (the caller runs its own kernel), else RAD_OK or an error.
  * w_ld: the weight's row bytes, which must be the blocks' (K / qk * block bytes). */
 extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
-                                  void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s) {
+                                  void* y, long long y_ld, int f32out, int M, int N, int K, int chain, RadStream s) {
     if (M < 1 || N < 16 || N % 16 || K < 256) return 1;
     if (iq2 ? (K % 256 || w_ld != (long long)(K / 256) * 66) : (K % 128 || w_ld != (long long)(K / 32) * 34)) return 1;
     if (((uintptr_t)w & 3u) || ((uintptr_t)x & 15u) || (x_ld & 7)) return 1;
     const uint8_t* wb = (const uint8_t*)w;
     const __hip_bfloat16* xb = (const __hip_bfloat16*)x;
-    if (f32out) return launch(iq2, wb, xb, (long)x_ld, (float*)y, (long)y_ld, M, N, K, s);
-    return launch(iq2, wb, xb, (long)x_ld, (__hip_bfloat16*)y, (long)y_ld, M, N, K, s);
+    if (f32out) return launch(iq2, wb, xb, (long)x_ld, (float*)y, (long)y_ld, M, N, K, chain, s);
+    return launch(iq2, wb, xb, (long)x_ld, (__hip_bfloat16*)y, (long)y_ld, M, N, K, chain, s);
 }
 
 /* moe_gemm_ggml over IQ2_XXS experts in the decode band; 1 = not served. W: experts back to back

@@ -342,10 +342,10 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
 inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
     if (src.top_k <= 0 || !src.ye || !src.ew || !src.sorted) return RAD_OK;
     if (g.world == 1) {
-        if (!op_write) return RAD_OK;
+        if (!op_write || !rad_op_declared(b, "gather_hc_write")) return RAD_OK;
         const bool shared = src.sh && src.sg;
         gsrc = src;
-        int64_t rows = src.rows < 64 ? src.rows : 64;
+        int64_t rows = src.rows;
         if (rows < 1) return RAD_OK;
         const rad_buf rd[7] = { src.ye, src.ew, src.sorted, w.inj, w.h, src.sh, src.sg };
         const rad_buf wr[1] = { w.h };

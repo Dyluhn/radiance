@@ -24,7 +24,7 @@ static inline int64_t exl3i_moe_unit_bytes(int64_t T, int64_t n_expert, int64_t 
  * tokens a pass -- a run is at most the pass's tokens --, the prefill form (EXL3I_MOE_MT tiles, a prep dispatch) past it */
 #define EXL3I_MOE_DEC_TOK 16
 #ifndef EXL3I_MOE_MT
-#define EXL3I_MOE_MT 4
+#define EXL3I_MOE_MT 5
 #endif
 static inline int exl3i_moe_rw(int64_t T, int64_t top_k) {
     return (T + top_k - 1) / top_k <= EXL3I_MOE_DEC_TOK ? 16 : 16 * EXL3I_MOE_MT;

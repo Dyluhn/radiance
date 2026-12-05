@@ -174,8 +174,11 @@ struct KernelRec {
     uint8_t     hid_size[16];
     std::string name;
     /* A chained form (RadKernelChainFn): its name carries "r4dchain". Only such a kernel gets a
-     * chain record and may lose its barrier bit; a row's other kernels keep the bit. */
+     * chain record and may lose its barrier bit; a row's other kernels keep the bit. A form named
+     * "r4dchain_ord" keeps its entry barrier bit (ordered=true, no prologue spin) while still
+     * advancing the chain counter on exit so the next chained kernel launches with 0us gap. */
     bool        chained = false;
+    bool        chain_ord = false;
 };
 
 struct ModuleImage {
@@ -544,6 +547,7 @@ KernelRec* resolve(Func* fn, int ord) {
     auto k = std::make_unique<KernelRec>();
     k->name = fn->name;
     k->chained = k->name.find("r4dchain") != std::string::npos;
+    k->chain_ord = k->name.find("r4dchain_ord") != std::string::npos;
     hsa_executable_symbol_get_info(s, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &k->object);
     hsa_executable_symbol_get_info(s, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_KERNARG_SEGMENT_SIZE,
                                    &k->kernarg_size);
@@ -1195,6 +1199,10 @@ struct TapeRec {
     /* A chained kernel whose library acquires for it in the kernel (chain_bare): played without
      * its barrier bit, its packet takes no acquire from the packet processor. */
     uint8_t  bare = 0;
+    /* Ordered-entry chained kernel ("r4dchain_ord"): keeps its entry barrier bit while still
+     * writing a chain record and advancing chain_issued so the following chained kernel drops
+     * its barrier bit. */
+    uint8_t  chain_ord = 0;
 };
 
 struct Tape {
@@ -1215,13 +1223,15 @@ inline bool capturing() { return t_tape && t_tape_pause == 0; }
 
 /* A dispatch just written at `p` on `s`, with its argument block `ka`. */
 void tape_note_dispatch(Stream* s, const hsa_kernel_dispatch_packet_t* p, uint16_t setup,
-                        const unsigned char* ka, uint32_t n, uint8_t fence, bool chain, bool bare) {
+                        const unsigned char* ka, uint32_t n, uint8_t fence, bool chain, bool bare,
+                        bool chain_ord = false) {
     Tape* t = t_tape;
     TapeRec r;
     r.kind = kTapeDispatch;
     r.fence = fence;
     r.chain = chain ? 1 : 0;
     r.bare = chain && bare ? 1 : 0;
+    r.chain_ord = chain && chain_ord ? 1 : 0;
     r.peer = t_peer ? 1 : 0;
     r.s = s;
     r.pkt = *p;
@@ -1422,7 +1432,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
                        n <= RAD_CHAIN_KARG_OFF;
     if (k->chained) chain_record(s, slot, chain, s->chain_issued);
     const bool bare = chain && chain_bare(s);
-    if (capturing()) tape_note_dispatch(s, p, setup, ka, n, fence, chain, bare);
+    if (capturing()) tape_note_dispatch(s, p, setup, ka, n, fence, chain, bare, k->chain_ord);
     /* Attach the ride after the tape copied the packet: a recorded packet carries no signal, and
      * a play attaches whichever ride is pending then (PlayRun::put). */
     if (s->ride.handle) {
@@ -1434,7 +1444,8 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     const int rel = (fence & kFenceReleaseSystem) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
      * the bit, since its completion must cover everything before it. */
-    const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
+    const bool keep = k->chain_ord ||
+                      !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
                         !(s->peer_inflight && card_shared(s)));
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
@@ -1554,7 +1565,7 @@ struct PlayRun {
          * dependent while the frontier is open: the analysis let it start beside the last
          * dependent packet because that packet's barrier held both behind everything earlier, and
          * a chained packet that dropped the bit holds only itself, in its prologue. */
-        const bool dependent = foreign || !r.overlap || done.handle || (!chain && s->frontier_open);
+        const bool dependent = foreign || !r.overlap || done.handle || r.chain_ord || (!chain && s->frontier_open);
         if (r.chain && tape) {
             char* slot = s->karg + (size_t)(idx & s->mask) * kKargSlot;
             if (chain) {
@@ -1577,7 +1588,7 @@ struct PlayRun {
          * start early (it touched nothing in flight) adds nothing to the counter, so a chained
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
-        if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
+        if (chain && !r.chain_ord && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
         /* Nor behind a collective on a shared card, which covers a chained overlap as well: its
          * prologue waits for blocks that may be the collective's. */
         if (chain && s->peer_inflight && card_shared(s)) ordered = true;

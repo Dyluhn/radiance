@@ -237,14 +237,17 @@ __global__ void r4d_ar_hc_write_kernel(
 
 /* inv[f] = i for every sorted row i holding slot f, -1 for a slot no row holds. One block, so the
  * clear and the scatter are separated by a barrier. */
+template <class CH = R4dUnchained>
 __global__ void r4d_ar_gather_inv_kernel(int* __restrict__ inv, const int* __restrict__ sorted,
                                          int T) {
+  if constexpr (CH::on) r4d_chain_wait();
   for (int x = threadIdx.x; x < T; x += blockDim.x) inv[x] = -1;
   __syncthreads();
   for (int i = threadIdx.x; i < T; i += blockDim.x) {
     const int f = sorted[i];
     if (f >= 0 && f < T) inv[f] = i;
   }
+  if constexpr (CH::on) r4d_chain_done();
 }
 
 // CH `r4dchain`: the chained form (r4d_chain.h); no block returns early.
@@ -376,9 +379,12 @@ __global__ void r4d_ar_hc_write_reg_kernel(
   const int row = kk / wpr, i0 = (kk - row * wpr) * 8;
 
   /* Everything that does not depend on the peer, issued before the first atomic returns. */
-  const int4 v = y4[kk];
+  int4 v = make_int4(0, 0, 0, 0);
   R4dArHcPre pre;
-  r4d_ar_hc_write_load(inj, h, row, i0, n, hc, irow, hrow, pre);
+  if (live) {
+    v = y4[k];
+    r4d_ar_hc_write_load(inj, h, row, i0, n, hc, irow, hrow, pre);
+  }
 
   r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);   // device-resident, replay-safe
   const unsigned int s = s_seq;
@@ -435,7 +441,7 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
   const int row = kk / wpr, i0 = (kk - row * wpr) * 8;
 
   R4dArHcPre pre;
-  r4d_ar_hc_write_load(inj, h, row, i0, n, hc, irow, hrow, pre);
+  if (live) r4d_ar_hc_write_load(inj, h, row, i0, n, hc, irow, hrow, pre);
 
   r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);   // device-resident, replay-safe
   const unsigned int s = s_seq;
@@ -1032,10 +1038,14 @@ void r4d_ar_hc_write(long peer_scratch, long my_scratch, long peer_flags, long m
     return;
   }
   if (ar_reg_form(n16, nb, nt, hc, stage)) {
+    const int w_reg = (n16 + nb - 1) / nb;
+    int nt_reg = (w_reg + 31) & ~31;
+    if (nt_reg < 64) nt_reg = 64;
+    if (nt_reg > nt) nt_reg = nt;
     /* Tests only: every push lands after its flag (drain 4). */
     const int dr = g_ar_late_push ? 4 : (int)drain;
 #define R4D_ARHWR(CH_)                                                                          \
-  r4d_ar_hc_write_reg_kernel<CH_><<<nb, nt, 0, st>>>(                                           \
+  r4d_ar_hc_write_reg_kernel<CH_><<<nb, nt_reg, 0, st>>>(                                       \
       (int4*)y, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned*)peer_flags,           \
       (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, \
       n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, dr, nbw, (long long*)gate,         \
@@ -1124,7 +1134,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
         inv_, (long long*)gate, (unsigned int*)gate_ctr, stg)
     if (by_inv) {
-      r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+      r4d_ar_gather_inv_kernel<R4dUnchained><<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
       R4D_ARGHWS(2, R4dUnchained, (const int*)inv);
     } else if (chain) {
       R4D_ARGHWS(1, r4dchain, nullptr);
@@ -1141,7 +1151,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
         inv_, (long long*)gate, (unsigned int*)gate_ctr)
     if (by_inv) {
-      r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+      r4d_ar_gather_inv_kernel<R4dUnchained><<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
       R4D_ARGHWC(2, R4dUnchained, (const int*)inv);
     } else if (chain) {
       R4D_ARGHWC(1, r4dchain, nullptr);
@@ -1150,10 +1160,14 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
     }
 #undef R4D_ARGHWC
   } else if (!by_inv && ar_reg_form(n16, nb, nt, hc, stage)) {
+    const int w_reg = (n16 + nb - 1) / nb;
+    int nt_reg = (w_reg + 31) & ~31;
+    if (nt_reg < 64) nt_reg = 64;
+    if (nt_reg > nt) nt_reg = nt;
     /* Tests only: every push lands after its flag (drain 4). */
     const int dr = g_ar_late_push ? 4 : (int)drain;
 #define R4D_ARGHWR(CH_)                                                                         \
-    r4d_ar_gather_hc_write_reg_kernel<CH_><<<nb, nt, 0, st>>>(                                  \
+    r4d_ar_gather_hc_write_reg_kernel<CH_><<<nb, nt_reg, 0, st>>>(                              \
         (int4*)y, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned*)peer_flags,         \
         (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, \
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, dr, nbw, G, (long long*)gate,    \
@@ -1161,7 +1175,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
     if (chain) R4D_ARGHWR(r4dchain); else R4D_ARGHWR(R4dUnchained);
 #undef R4D_ARGHWR
   } else if (by_inv) {
-    r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+    r4d_ar_gather_inv_kernel<R4dUnchained><<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
     R4D_ARGHW(true, R4dUnchained, (const int*)inv);
   } else if (chain) {
     R4D_ARGHW(false, r4dchain, nullptr);

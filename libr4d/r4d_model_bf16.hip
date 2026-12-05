@@ -114,45 +114,48 @@ __global__ __launch_bounds__(kThreads) void r4dchain_embed_lookup(R4D_EL_PARAMS)
 // Bit-identical to libavx's lookup table: a code decodes to f32 exactly (v_cvt_pk_f32_fp8 or the
 // software form in r4d_fp8_wmma.h), the scale product rounds once in f32, and f32_to_bf16 rounds
 // to nearest even. An id outside [0, n_vocab) after the offset writes a zero row.
-template <uint32_t V, bool Q>
+template <uint32_t V, bool Q, class CH = R4dUnchained>
 __global__ __launch_bounds__(kThreads) void embed_lookup_q_kernel(
     const int32_t* __restrict__ tok, const void* __restrict__ wte, const void* __restrict__ sc,
     uint32_t sc_f32, uint16_t* __restrict__ x, uint32_t M, uint32_t n_embd, int32_t n_vocab,
     int32_t vocab_off, uint32_t x_ld) {
+    if constexpr (CH::on) r4d_chain_wait();
     const uint32_t per_row = n_embd / V;
     const uint64_t g = (uint64_t)blockIdx.x * kThreads + threadIdx.x;
-    if (g >= (uint64_t)M * per_row) return;
-    const uint32_t m = (uint32_t)(g / per_row), j = (uint32_t)(g % per_row) * V;
-    const int32_t id = tok[m] - vocab_off;
-    uint16_t* __restrict__ dst = x + (size_t)m * x_ld + j;
-    if (id < 0 || id >= n_vocab) {
-        if constexpr (V == 4) *(uint2*)dst = make_uint2(0u, 0u);
-        else                  dst[0] = 0;
-        return;
+    if (g < (uint64_t)M * per_row) {
+        const uint32_t m = (uint32_t)(g / per_row), j = (uint32_t)(g % per_row) * V;
+        const int32_t id = tok[m] - vocab_off;
+        uint16_t* __restrict__ dst = x + (size_t)m * x_ld + j;
+        if (id < 0 || id >= n_vocab) {
+            if constexpr (V == 4) *(uint2*)dst = make_uint2(0u, 0u);
+            else                  dst[0] = 0;
+        } else {
+            const float s = !sc ? 1.0f : sc_f32 ? *(const float*)sc : bf16_to_f32(*(const uint16_t*)sc);
+            const size_t at = (size_t)id * n_embd + j;
+            float v[V];
+            if constexpr (Q && V == 4) {
+                const uint32_t q = *(const uint32_t*)((const uint8_t*)wte + at);
+                const v2f lo = r4d_fp8::e4m3_pk<false>(q), hi = r4d_fp8::e4m3_pk<true>(q);
+                v[0] = lo.x; v[1] = lo.y; v[2] = hi.x; v[3] = hi.y;
+            } else if constexpr (Q) {
+                v[0] = r4d_fp8::e4m3(((const uint8_t*)wte)[at]);
+            } else if constexpr (V == 4) {
+                const uint2 b = *(const uint2*)((const uint16_t*)wte + at);
+                v[0] = bf16_to_f32((uint16_t)b.x); v[1] = bf16_to_f32((uint16_t)(b.x >> 16));
+                v[2] = bf16_to_f32((uint16_t)b.y); v[3] = bf16_to_f32((uint16_t)(b.y >> 16));
+            } else {
+                v[0] = bf16_to_f32(((const uint16_t*)wte)[at]);
+            }
+            if constexpr (V == 4) {
+                *(uint2*)dst = make_uint2(
+                    (uint32_t)f32_to_bf16(v[0] * s) | ((uint32_t)f32_to_bf16(v[1] * s) << 16),
+                    (uint32_t)f32_to_bf16(v[2] * s) | ((uint32_t)f32_to_bf16(v[3] * s) << 16));
+            } else {
+                dst[0] = f32_to_bf16(v[0] * s);
+            }
+        }
     }
-    const float s = !sc ? 1.0f : sc_f32 ? *(const float*)sc : bf16_to_f32(*(const uint16_t*)sc);
-    const size_t at = (size_t)id * n_embd + j;
-    float v[V];
-    if constexpr (Q && V == 4) {
-        const uint32_t q = *(const uint32_t*)((const uint8_t*)wte + at);
-        const v2f lo = r4d_fp8::e4m3_pk<false>(q), hi = r4d_fp8::e4m3_pk<true>(q);
-        v[0] = lo.x; v[1] = lo.y; v[2] = hi.x; v[3] = hi.y;
-    } else if constexpr (Q) {
-        v[0] = r4d_fp8::e4m3(((const uint8_t*)wte)[at]);
-    } else if constexpr (V == 4) {
-        const uint2 b = *(const uint2*)((const uint16_t*)wte + at);
-        v[0] = bf16_to_f32((uint16_t)b.x); v[1] = bf16_to_f32((uint16_t)(b.x >> 16));
-        v[2] = bf16_to_f32((uint16_t)b.y); v[3] = bf16_to_f32((uint16_t)(b.y >> 16));
-    } else {
-        v[0] = bf16_to_f32(((const uint16_t*)wte)[at]);
-    }
-    if constexpr (V == 4) {
-        *(uint2*)dst = make_uint2(
-            (uint32_t)f32_to_bf16(v[0] * s) | ((uint32_t)f32_to_bf16(v[1] * s) << 16),
-            (uint32_t)f32_to_bf16(v[2] * s) | ((uint32_t)f32_to_bf16(v[3] * s) << 16));
-    } else {
-        dst[0] = f32_to_bf16(v[0] * s);
-    }
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 // ---------------------------------------------------------------------------- gather_rows
@@ -1146,18 +1149,20 @@ static int embed_lookup_bf16_emit(long tok, long wte, long x, int M, int n_embd,
  * 8 bytes); otherwise one entry per thread. */
 static int embed_lookup_q_emit(const int32_t* tok, const void* wte, bool q, const void* sc,
                                bool sc_f32, uint16_t* x, long long M, int n_embd, int n_vocab,
-                               int vocab_off, long long x_ld, RadStream stream) {
+                               int vocab_off, long long x_ld, RadStream stream, bool chain = false) {
     const bool quad = n_embd % 4 == 0 && x_ld % 4 == 0 && r4d_aligned(x, 8) &&
                       r4d_aligned(wte, q ? 4 : 8);
     const uint64_t threads = (uint64_t)M * (uint64_t)(quad ? n_embd / 4 : n_embd);
     const dim3 grid((uint32_t)((threads + kThreads - 1) / kThreads));
-#define R4D_ELQ(V, Q)                                                                             \
-    R4D_EMIT(stream, (embed_lookup_q_kernel<V, Q>), grid, dim3(kThreads), 0, tok, wte, sc,      \
+#define R4D_ELQC(V, Q, CH_)                                                                       \
+    R4D_EMIT(stream, (embed_lookup_q_kernel<V, Q, CH_>), grid, dim3(kThreads), 0, tok, wte, sc,   \
              (uint32_t)(sc_f32 ? 1u : 0u), x, (uint32_t)M, (uint32_t)n_embd, (int32_t)n_vocab,   \
              (int32_t)vocab_off, (uint32_t)x_ld)
+#define R4D_ELQ(V, Q) (chain ? R4D_ELQC(V, Q, r4dchain) : R4D_ELQC(V, Q, R4dUnchained))
     const int rc = quad ? (q ? R4D_ELQ(4, true) : R4D_ELQ(4, false))
                         : (q ? R4D_ELQ(1, true) : R4D_ELQ(1, false));
 #undef R4D_ELQ
+#undef R4D_ELQC
     return rc == RAD_OK ? 0 : -4;
 }
 
@@ -2092,10 +2097,11 @@ extern "C" int r4d_rad_embed_lookup_q(const RadArgs* a, RadStream stream) {
     if (x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || r4d_numel(tok) < M) return R4D_NO(RAD_E_SHAPE);
 
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     return embed_lookup_q_emit((const int32_t*)r4d_addr(tok), (const void*)r4d_addr(wte), q,
                                sc ? (const void*)r4d_addr(sc) : nullptr,
                                sc && sc->dtype == RAD_F32, (uint16_t*)r4d_addr(x), M,
-                               (int)n_embd, (int)n_vocab, (int)voff, x_ld, stream) == 0
+                               (int)n_embd, (int)n_vocab, (int)voff, x_ld, stream, chain) == 0
                ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -2554,7 +2560,7 @@ extern "C" int r4d_rad_sigmoid(const RadArgs* a, RadStream s) {
     if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
 
     return sigmoid_emit(r4d_addr(x), r4d_addr(y), (int)M, (int)n, (int)x_ld, (int)y_ld,
-                        (long)(uintptr_t)s, r4d_geti_or(a, "chain", 0) != 0 && M <= 64) == 0
+                        (long)(uintptr_t)s, r4d_geti_or(a, "chain", 0) != 0 && M <= 512) == 0
         ? RAD_OK
         : RAD_E_DEVICE;
 }

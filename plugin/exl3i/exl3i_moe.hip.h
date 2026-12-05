@@ -39,7 +39,7 @@
 #ifndef EXL3I_MOE_PF          // load stages of the K loop
 #define EXL3I_MOE_PF 2
 #endif
-#ifndef EXL3I_MOE_ALDS        // double-buffered LDS activation staging on prefill (MT > 1)
+#ifndef EXL3I_MOE_ALDS        // double-buffered LDS activation staging on large prefill (MT >= 4)
 #define EXL3I_MOE_ALDS 0
 #endif
 #ifndef EXL3I_MOE_NT          // nontemporal weight loads on single-tile decode (0 keeps L2 reuse across C>1)
@@ -60,13 +60,13 @@
 #ifndef EXL3I_MOE_WPE_PF      // amdgpu_waves_per_eu hint on prefill (0 = default)
 #define EXL3I_MOE_WPE_PF 0
 #endif
-#ifndef EXL3I_MOE_GF2_DEC     // GF2 mode for decode (MT=1): 0=L1D, 1=v_perm, 2=FULL_LDS (LUT+T_LO+T_HI)
+#ifndef EXL3I_MOE_GF2_DEC     // GF2 mode for decode (MT=1): 0=L1D, 1=v_perm POS[2048], 2=FULL_LDS, 3=HYB6/2, 4=HYB4/4
 #define EXL3I_MOE_GF2_DEC 1
 #endif
-#ifndef EXL3I_MOE_GF2_PF2     // GF2 mode for medium prefill (MT=2): 0=L1D, 1=v_perm, 2=FULL_LDS
+#ifndef EXL3I_MOE_GF2_PF2     // GF2 mode for medium prefill (MT=2): 0=L1D, 1=v_perm POS[2048], 2=FULL_LDS, 4=HYB4/4
 #define EXL3I_MOE_GF2_PF2 1
 #endif
-#ifndef EXL3I_MOE_GF2_PF4     // GF2 mode for large prefill (MT=4): 0=L1D, 1=v_perm, 2=FULL_LDS
+#ifndef EXL3I_MOE_GF2_PF4     // GF2 mode for large prefill (MT=4): 0=L1D, 1=v_perm POS[2048], 2=FULL_LDS, 4=HYB4/4
 #define EXL3I_MOE_GF2_PF4 1
 #endif
 #ifndef EXL3I_MOE_INLINE_UNITS // inline 2-level wave32 unit scan on single-tile decode (eliminates units launch & barrier)
@@ -136,14 +136,14 @@ static __device__ __forceinline__ void exl3i_moe_units_body(const Exl3iMoe& q) {
 
 template <class CH>
 static __global__ void __launch_bounds__(256) exl3i_moe_units_kernel(Exl3iMoe q) {
-  if constexpr (CH::on) exl3i_chain_wait();
+  if constexpr (CH::wait) exl3i_chain_wait();
   exl3i_moe_units_body(q);
-  if constexpr (CH::on) exl3i_chain_done();
+  if constexpr (CH::done) exl3i_chain_done();
 }
 
 // ----------------------------------------------------------------------------- the input rotation of a unit's rows
 // Rotates 128-feature blocks [kb0, kb1) of rows [rc, rc + nrows) into xr[row][mat * cols + kb * 128].
-template <int MATS, bool GATHER = (MATS == 2)>
+template <int MATS, bool GATHER = (MATS == 2), bool NT_STORE = false>
 static __device__ __forceinline__ void moe_rotate(const Exl3r4dGemm& p, const Planes& w, int rc, int nrows, int wave,
                                                   int nwaves, int lane, int kb0, int kb1) {
   constexpr int NB = 4;
@@ -173,13 +173,15 @@ static __device__ __forceinline__ void moe_rotate(const Exl3r4dGemm& p, const Pl
     for (int b = 0; b < NB; b++)
       if (t0 + b * nwaves < tasks) {   // wave-uniform
         const v2u o = bt[b] >= 0 ? rotate128_math(bx[b], bs[b], p.x_bf16 == 0, lane) : (v2u)(0u);
-        *(v2u*)(xo + (size_t)(rc + bi[b]) * p.xr_pitch + bm[b] * w.cols + bk[b] * 128 + 4 * lane) = o;
+        v2u* const dst = (v2u*)(xo + (size_t)(rc + bi[b]) * p.xr_pitch + bm[b] * w.cols + bk[b] * 128 + 4 * lane);
+        if constexpr (NT_STORE) __builtin_nontemporal_store(o, dst);
+        else *dst = o;
       }
   }
 }
 
 // The prefill / medium-batch rotation: one workgroup a unit, before the GEMM (stream-ordered).
-template <int MATS, bool GATHER = (MATS == 2)>
+template <int MATS, bool GATHER = (MATS == 2), bool NT_STORE = false>
 static __global__ void __launch_bounds__(256) exl3i_moe_prep_kernel(Exl3iMoe q) {
   const Exl3r4dGemm& p = q.q.g;
   const int u = (int)blockIdx.x;
@@ -190,7 +192,7 @@ static __global__ void __launch_bounds__(256) exl3i_moe_prep_kernel(Exl3iMoe q) 
   const Planes w = planes_of(p, e);
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
-  moe_rotate<MATS, GATHER>(p, w, rc, r1 - rc, wave, 256 / WAVE32, lane, 0, w.cols / 128);
+  moe_rotate<MATS, GATHER, NT_STORE>(p, w, rc, r1 - rc, wave, 256 / WAVE32, lane, 0, w.cols / 128);
 }
 
 static __device__ __forceinline__ void* rfl_ptr(const void* p) {
@@ -301,7 +303,8 @@ static __device__ __forceinline__ void epilogue_dot_1row(const Exl3r4dGemm& p, c
 }
 
 // ----------------------------------------------------------------------------- one unit x one 128-column block
-template <class R, int NPW, int MATS, int MT, bool ROT, bool GATHER = (MATS == 2), bool UP = false, bool KS = false, bool DOT = false>
+template <class R, int NPW, int MATS, int MT, bool ROT, bool GATHER = (MATS == 2), bool UP = false, bool KS = false,
+          bool DOT = false, bool PRELOADED_LUT = false>
 static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Planes& w, int u, int cb, int rc, int r1,
                                                 float* lds, int m, int ksn, float* kpart, unsigned* kctr) {
   constexpr int NW = R::NW;
@@ -312,7 +315,7 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
                            ((MT > 1) ? (EXL3I_MOE_PF_GF2_LDS != 0) : (EXL3I_MOE_DEC_GF2_LDS != 0));
   constexpr int kGf2Mode = (MT == 1) ? EXL3I_MOE_GF2_DEC : (MT == 2) ? EXL3I_MOE_GF2_PF2 : EXL3I_MOE_GF2_PF4;
   constexpr bool kGf2FullLds = kGf2Lds && (kGf2Mode == 2);
-  constexpr bool kAlds = (MT > 1) && !ROT && (EXL3I_MOE_ALDS != 0);
+  constexpr bool kAlds = (MT >= 4) && !ROT && (EXL3I_MOE_ALDS != 0);
   constexpr int kKC = (MATS == 2) ? 2 : 4;
   constexpr int kAP = 16 * kKC + 8;
   constexpr int kRows = 16 * MT;
@@ -345,7 +348,10 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
   for (int r = 0; r < 2; r++)
 #pragma unroll
     for (int x = 0; x < NW; x++) wvo[r][x] = 4u * (unsigned)plan.woff[r][x];
+  constexpr bool kUseB64 = R::K56 && (MATS == 2) && (DOT || KS);
   const unsigned bwm = wvo[0][0], bw0 = wvo[0][1], bwp = wvo[1][NW - 1];
+  const unsigned b64_0 = (lane == 0) ? 0u : wvo[0][0];
+  const unsigned b64_1 = wvo[1][0];
   const unsigned* wexp = w.codes;
   const size_t kbytes = (size_t)ntiles * WORDS * 4;
   const __amdgpu_buffer_rsrc_t wrs = __builtin_amdgcn_make_buffer_rsrc(rfl_ptr(wexp), (short)0, 0x7fffffff, 0x31004000);
@@ -362,6 +368,11 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
         z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * 128, so_, kAux);    \
         q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * 128, so_, kAux);    \
         W_[j][0][0] = m_; W_[j][0][1] = z_; W_[j][1][0] = z_; W_[j][1][1] = q_;      \
+      } else if constexpr (kUseB64) {                                                \
+        const v2u p0_ = __builtin_amdgcn_raw_buffer_load_b64(wrs, b64_0 + j * WORDS * 4, so_, kAux); \
+        const v2u p1_ = __builtin_amdgcn_raw_buffer_load_b64(wrs, b64_1 + j * WORDS * 4, so_, kAux); \
+        W_[j][0][0] = p0_[0]; W_[j][0][1] = p0_[1];                                  \
+        W_[j][1][0] = p1_[0]; W_[j][1][1] = p1_[1];                                  \
       } else {                                                                       \
         _Pragma("unroll") for (int r = 0; r < 2; r++)                                \
           _Pragma("unroll") for (int x = 0; x < NW; x++)                             \
@@ -381,6 +392,7 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
   constexpr bool kRotLds = DOT && ROT;
   const int rot_blocks = kb1 - kb0;
   const int nrun = r1 - rc;
+  const int nt_live = (MT > 1) ? __builtin_amdgcn_readfirstlane((nrun + 15) / 16) : 1;
   uint16_t* gf2_lds = nullptr;
   if constexpr (kGf2Lds) {
     if constexpr (kAlds) {
@@ -391,7 +403,21 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
       gf2_lds = (uint16_t*)lds;
     }
   }
-  constexpr size_t kXrlOff = kGf2Lds ? 8256 : 64;
+  auto moe_decode_w = [&](const unsigned (&wraw)[2][NW]) __attribute__((always_inline)) -> v8h {
+    if constexpr (kUseB64) {
+      unsigned wfix[2][NW];
+      const unsigned wlast = __builtin_amdgcn_readlane(wraw[1][1], 31);
+      wfix[0][0] = (lane == 0) ? wlast : wraw[0][0];
+      wfix[0][1] = (lane == 0) ? wraw[0][0] : wraw[0][1];
+      wfix[1][0] = wraw[1][0];
+      wfix[1][1] = wraw[1][1];
+      return plan.template decode<false, kGf2Lds, kGf2Mode>(wfix, gf2_lds);
+    } else {
+      return plan.template decode<false, kGf2Lds, kGf2Mode>(wraw, gf2_lds);
+    }
+  };
+  constexpr size_t kGf2LdsUse = kGf2Lds ? (kGf2FullLds ? (size_t)EXL3I_GF2_FULL_LDS_BYTES : (size_t)EXL3I_GF2_LDS_BYTES) : 0;
+  constexpr size_t kXrlOff = kGf2Lds ? (kGf2LdsUse + 64) : 64;
   _Float16* const xrl = reinterpret_cast<_Float16*>((unsigned char*)lds + kXrlOff);
   if constexpr (kRotLds) {
     // Single-row rotation directly into LDS (lds+8256, 64B-aligned): zero global xr writes,
@@ -416,11 +442,11 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
   } else if constexpr (ROT) {
     moe_rotate<MATS, GATHER>(p, w, rc, min(EXL3_BLOCK * MT, r1 - rc), wave, WV, lane, kb0, kb1);
   }
-  if constexpr (kGf2Lds && !kAlds) {
+  if constexpr (kGf2Lds && !kAlds && !PRELOADED_LUT) {
     if constexpr (kGf2FullLds) exl3i_gf2_full_lds_load(gf2_lds, tid, WV * WAVE32);
     else exl3i_gf2_lds_load(gf2_lds, tid, WV * WAVE32);
   }
-  if constexpr (ROT || (kGf2Lds && !kAlds)) {
+  if constexpr (ROT || (kGf2Lds && !kAlds && !PRELOADED_LUT)) {
     __syncthreads();   // release/acquire on global/LDS (ROT) and LDS (GF2 LUT4096)
   }
 
@@ -533,13 +559,42 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
         for (int t = 0; t < MT; t++) af[t] = frag_lds(ab_ + (16 * t + nl) * kAP + st * 16 + 4 * h);
 #pragma unroll
         for (int j = 0; j < NPW; j++) {
-          const v8h wf = plan.template decode<false, kGf2Lds, kGf2Mode>(wb[st % PF][j], gf2_lds);
+          const v8h wf = moe_decode_w(wb[st % PF][j]);
 #pragma unroll
           for (int t = 0; t < MT; t++) acc[t][j] = mma(wf, af[t], acc[t][j]);
         }
       }
       if (c + 1 < nchunks) slab_store((c + 1) & 1);
       lds_barrier();
+    }
+  } else if constexpr (MT > 1) {
+    // Prefill (MT=2 / MT=5): load activation tiles af[t] on-the-fly ONLY for t < nt_live (workgroup-uniform SGPR),
+    // avoiding ab[PF][MT] VGPR bloat/spills and skipping empty tail tiles while keeping weight loads pipelined.
+    static_assert(8 % PF == 0, "kps is always a multiple of 8 (128-feature blocks)");
+    for (int ks = 0; ks + PF <= kps; ks += PF) {
+#pragma unroll
+      for (int st = 0; st < PF; st++) {
+        const int cur = ks + st;
+        const int ls = cur + PF - 1 < kps ? cur + PF - 1 : kps - 1;
+        MOE_LOADW(ls, wb[(st + PF - 1) % PF]);
+        v8h af[MT];
+#pragma unroll
+        for (int t = 0; t < MT; t++) {
+          if (t < nt_live) {
+            union { v2u w[2]; v8h f; } x_;
+            x_.w[0] = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t], (unsigned)cur * 32u, 0);
+            x_.w[1] = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t] + 16u, (unsigned)cur * 32u, 0);
+            af[t] = x_.f;
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < NPW; j++) {
+          const v8h wf = moe_decode_w(wb[st][j]);
+#pragma unroll
+          for (int t = 0; t < MT; t++)
+            if (t < nt_live) acc[t][j] = mma(wf, af[t], acc[t][j]);
+        }
+      }
     }
   } else {
     v8h ab[PF][MT];
@@ -553,7 +608,7 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
         MOE_LOAD(ls, wb[(st + PF - 1) % PF], ab[(st + PF - 1) % PF]);
 #pragma unroll
         for (int j = 0; j < NPW; j++) {
-          const v8h wf = plan.template decode<false, kGf2Lds, kGf2Mode>(wb[st][j], gf2_lds);
+          const v8h wf = moe_decode_w(wb[st][j]);
           if constexpr (DOT) {
             const v8h af_ = ab[st][0];
             float d_ = dacc[j];
@@ -632,7 +687,7 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
   } else {
 #pragma unroll
     for (int t = 0; t < MT; t++)
-      if (t == 0 || 16 * t < nrun)
+      if (t == 0 || t < nt_live)
         epilogue_block<NPW, MATS, false, false, true, UP>(p, w, acc[t], col_local, 0, lane, cb, row[t], in_run[t], live[t], lds);
   }
 }
@@ -791,7 +846,7 @@ static unsigned* exl3i_moe_kctr_for(void* stream, const void* key) {
 template <class R, int NPW, int MATS, int MT, bool ROT, bool GATHER, bool UP, bool KS, bool DOT = false,
           class CH = Exl3iUnchained>
 static __global__ void EXL3I_MOE_ATTR_DEC(8 * MATS / NPW * WAVE32) exl3i_moe_gemm_dec_kernel(Exl3iMoe q) {
-  if constexpr (CH::on) exl3i_chain_wait();
+  if constexpr (CH::wait) exl3i_chain_wait();
   extern __shared__ float lds[];
   const Exl3r4dGemm& p = q.q.g;
   const int u = (int)blockIdx.y;
@@ -800,11 +855,15 @@ static __global__ void EXL3I_MOE_ATTR_DEC(8 * MATS / NPW * WAVE32) exl3i_moe_gem
   if (q.units == nullptr) {
     if constexpr (DOT) {
       // rw==1 only writes 4B s_u[0] right after gf2_lds (if used) and before xrl: disjoint, zero extra barrier.
-      constexpr size_t kSuOff = ((R::CBV == EXL3I_DEV_CB_GF2) && (EXL3I_GF2_LDS_BYTES > 0) && (EXL3I_MOE_DEC_GF2_LDS != 0)) ? 8192 : 0;
+      constexpr size_t kSuOff = ((R::CBV == EXL3I_DEV_CB_GF2) && (EXL3I_GF2_LDS_BYTES > 0) && (EXL3I_MOE_DEC_GF2_LDS != 0))
+          ? ((EXL3I_MOE_GF2_DEC == 2) ? (size_t)EXL3I_GF2_FULL_LDS_BYTES : (size_t)EXL3I_GF2_LDS_BYTES)
+          : 0;
       active = inline_find_unit<8 * MATS / NPW>(q, u, reinterpret_cast<int*>((unsigned char*)lds + kSuOff), e, rc, r1);
     } else if constexpr (MATS == 2) {
       // gate_up smem is 20480 B: place sl after gf2_lds (8192) so it is disjoint and needs no extra barrier.
-      constexpr size_t kSuOff = ((R::CBV == EXL3I_DEV_CB_GF2) && (EXL3I_GF2_LDS_BYTES > 0) && (EXL3I_MOE_DEC_GF2_LDS != 0)) ? 8192 : 0;
+      constexpr size_t kSuOff = ((R::CBV == EXL3I_DEV_CB_GF2) && (EXL3I_GF2_LDS_BYTES > 0) && (EXL3I_MOE_DEC_GF2_LDS != 0))
+          ? ((EXL3I_MOE_GF2_DEC == 2) ? (size_t)EXL3I_GF2_FULL_LDS_BYTES : (size_t)EXL3I_GF2_LDS_BYTES)
+          : 0;
       active = inline_find_unit<8 * MATS / NPW>(q, u, reinterpret_cast<int*>((unsigned char*)lds + kSuOff), e, rc, r1);
     } else {
       // Reuse lds[0..] so down keeps smem=8192 B exact (8 WGs/WGP on 64KB LDS) with one cheap barrier before gf2_lds.
@@ -827,10 +886,10 @@ static __global__ void EXL3I_MOE_ATTR_DEC(8 * MATS / NPW * WAVE32) exl3i_moe_gem
     rc = __builtin_amdgcn_readfirstlane(rc);
     r1 = __builtin_amdgcn_readfirstlane(r1);
     const Planes w = planes_of(p, e);
-    moe_pass<R, NPW, MATS, MT, ROT, GATHER, UP, KS, DOT>(p, w, u, (int)blockIdx.x, rc, r1, lds, q.q.m, q.q.ksn,
-                                                         q.q.part, q.q.kctr);
+    moe_pass<R, NPW, MATS, MT, ROT, GATHER, UP, KS, DOT, false>(p, w, u, (int)blockIdx.x, rc, r1, lds, q.q.m, q.q.ksn,
+                                                                q.q.part, q.q.kctr);
   }
-  if constexpr (CH::on) exl3i_chain_done();
+  if constexpr (CH::done) exl3i_chain_done();
 }
 
 template <class R, int NPW, int MATS, int MT, bool ROT, bool GATHER, bool UP, bool KS>
@@ -864,7 +923,7 @@ static const void* moe_fn_dec_dn(int npw_dn, bool rot_in_gemm, bool ks) {
 }
 
 template <class R, bool DOT, class CH = Exl3iUnchained>
-static const void* moe_fn_dec(int mode, int npw_gu, int npw_dn, bool rot_in_gemm, bool ks) {
+static const void* moe_fn_dec_gu(int mode, int npw_gu, int npw_dn, bool rot_in_gemm, bool ks) {
   if (mode == 1) {
     if constexpr (DOT) {
       if (npw_gu == 1) {
@@ -879,18 +938,21 @@ static const void* moe_fn_dec(int mode, int npw_gu, int npw_dn, bool rot_in_gemm
                 : (const void*)exl3i_moe_gemm_dec_kernel<R, EXL3I_MOE_NPW_GU, 2, 1, true, true, false, false, DOT, CH>;
     return (const void*)exl3i_moe_gemm_dec_kernel<R, EXL3I_MOE_NPW_GU, 2, 1, false, true, false, false, DOT, CH>;
   }
-  if (mode == 2) {
-    if (npw_dn == 1) {
-      if (rot_in_gemm)
-        return ks ? (const void*)exl3i_moe_gemm_dec_kernel<R, 1, 1, 1, true, true, true, true, DOT, CH>
-                  : (const void*)exl3i_moe_gemm_dec_kernel<R, 1, 1, 1, true, true, true, false, DOT, CH>;
-      return (const void*)exl3i_moe_gemm_dec_kernel<R, 1, 1, 1, false, true, true, false, DOT, CH>;
-    }
+  if (npw_dn == 1) {
     if (rot_in_gemm)
-      return ks ? (const void*)exl3i_moe_gemm_dec_kernel<R, 2, 1, 1, true, true, true, true, DOT, CH>
-                : (const void*)exl3i_moe_gemm_dec_kernel<R, 2, 1, 1, true, true, true, false, DOT, CH>;
-    return (const void*)exl3i_moe_gemm_dec_kernel<R, 2, 1, 1, false, true, true, false, DOT, CH>;
+      return ks ? (const void*)exl3i_moe_gemm_dec_kernel<R, 1, 1, 1, true, true, true, true, DOT, CH>
+                : (const void*)exl3i_moe_gemm_dec_kernel<R, 1, 1, 1, true, true, true, false, DOT, CH>;
+    return (const void*)exl3i_moe_gemm_dec_kernel<R, 1, 1, 1, false, true, true, false, DOT, CH>;
   }
+  if (rot_in_gemm)
+    return ks ? (const void*)exl3i_moe_gemm_dec_kernel<R, 2, 1, 1, true, true, true, true, DOT, CH>
+              : (const void*)exl3i_moe_gemm_dec_kernel<R, 2, 1, 1, true, true, true, false, DOT, CH>;
+  return (const void*)exl3i_moe_gemm_dec_kernel<R, 2, 1, 1, false, true, true, false, DOT, CH>;
+}
+
+template <class R, bool DOT, class CH = Exl3iUnchained>
+static const void* moe_fn_dec(int mode, int npw_gu, int npw_dn, bool rot_in_gemm, bool ks) {
+  if (mode != 0) return moe_fn_dec_gu<R, DOT, CH>(mode, npw_gu, npw_dn, rot_in_gemm, ks);
   return moe_fn_dec_dn<R, DOT, CH>(npw_dn, rot_in_gemm, ks);
 }
 
@@ -913,15 +975,17 @@ static int exl3i_moe_launch_t(const Exl3iMoe* a, void* stream) {
   const int est_wgs = (int)(g.T < g.n_expert ? g.T : g.n_expert) * ncb;
   const int eff_wgs = (g.n_expert <= 128) ? (est_wgs + 1) / 2 : est_wgs;
   const int npw_dn = (single_tile && g.T <= 64) ? EXL3I_MOE_NPW_DN_DEC : EXL3I_MOE_NPW_DN_PF;
-  const int npw_gu = (!single_tile && a->rw != 32) ? EXL3I_MOE_NPW_GU_PF4
+  // Prefill MT=5 gate_up: NPW=2 (8 waves, 158 VGPRs -> 2 waves/SIMD instead of NPW=4's 256 VGPRs / 1 wave/SIMD).
+  const int npw_gu_pf = 2;
+  const int npw_gu = (!single_tile && a->rw != 32) ? npw_gu_pf
                    : (is_dot && eff_wgs <= 16) ? 1 : EXL3I_MOE_NPW_GU;
   const int npw = mode == 1 ? npw_gu : npw_dn;
-  if (a->rw != 1 && a->rw != 16 && a->rw != 32 && a->rw != 64) return RAD_E_INVAL;
+  if (a->rw != 1 && a->rw != 16 && a->rw != 32 && a->rw != 16 * EXL3I_MOE_MT) return RAD_E_INVAL;
   if (g.T < 1 || a->max_units < 1 || a->max_units > 65535) return RAD_E_UNSUPPORTED;
   if (g.cls[0].cols % 128 || g.y_cols % 128 || !a->units || !g.xr) return RAD_E_SHAPE;
   Exl3iMoe q = *a;
   if (!ks) q.q.ksn = 1;
-  bool use_inline = (EXL3I_MOE_INLINE_UNITS != 0) && single_tile && !prep && (is_dot ? g.T <= 256 : g.T <= 64);
+  bool use_inline = (EXL3I_MOE_INLINE_UNITS != 0) && single_tile && !prep && (g.T <= 256);
   if (use_inline && ks) {
     unsigned* kc = (a->max_units * ncb <= EXL3I_MOE_KCTR_N) ? exl3i_moe_kctr_for(stream, g.y) : nullptr;
     if (kc) q.q.kctr = kc;
@@ -937,9 +1001,16 @@ static int exl3i_moe_launch_t(const Exl3iMoe* a, void* stream) {
       return RAD_E_DEVICE;
   }
   if (prep && rot) {
-    const void* pf = mode == 1 ? (const void*)exl3i_moe_prep_kernel<2, true>
-                   : mode == 2 ? (const void*)exl3i_moe_prep_kernel<1, true>
-                               : (const void*)exl3i_moe_prep_kernel<1, false>;
+    // Use nontemporal stores when rotated xr exceeds 48 MiB (e.g. M>=1024 prefill) so xr avoids RFO & MALL thrash.
+    const size_t xr_bytes = (size_t)g.T * (size_t)mats * (size_t)g.cls[0].cols * 2;
+    const bool nt_prep = xr_bytes > (48u << 20);
+    const void* pf = nt_prep
+        ? (mode == 1 ? (const void*)exl3i_moe_prep_kernel<2, true, true>
+         : mode == 2 ? (const void*)exl3i_moe_prep_kernel<1, true, true>
+                     : (const void*)exl3i_moe_prep_kernel<1, false, true>)
+        : (mode == 1 ? (const void*)exl3i_moe_prep_kernel<2, true, false>
+         : mode == 2 ? (const void*)exl3i_moe_prep_kernel<1, true, false>
+                     : (const void*)exl3i_moe_prep_kernel<1, false, false>);
     if (hipLaunchKernel(pf, dim3((unsigned)a->max_units), dim3(256), args, 0, st) != hipSuccess) return RAD_E_DEVICE;
   }
   size_t smem = is_dot ? (size_t)1280
@@ -951,7 +1022,7 @@ static int exl3i_moe_launch_t(const Exl3iMoe* a, void* stream) {
   const int gf2_mode = single_tile ? EXL3I_MOE_GF2_DEC : (a->rw == 32 ? EXL3I_MOE_GF2_PF2 : EXL3I_MOE_GF2_PF4);
   const size_t gf2_lds_bytes = need_gf2_lds ? (size_t)(gf2_mode == 2 ? EXL3I_GF2_FULL_LDS_BYTES : EXL3I_GF2_LDS_BYTES) : 0;
   if (gf2_lds_bytes > smem) smem = gf2_lds_bytes;
-  const size_t xrl_off = need_gf2_lds ? (size_t)8256 : (size_t)64;
+  const size_t xrl_off = need_gf2_lds ? (gf2_lds_bytes + 64) : (size_t)64;
   if (use_inline && is_dot && smem < xrl_off) smem = xrl_off;
   if (is_dot && rot_in_gemm) {
     const int nkb = (int)(g.cls[0].cols / 128);
@@ -959,10 +1030,10 @@ static int exl3i_moe_launch_t(const Exl3iMoe* a, void* stream) {
     const size_t rot_lds_end = xrl_off + (size_t)mats * (size_t)max_kb * 256;
     if (rot_lds_end > smem) smem = rot_lds_end;
   }
-  if (!single_tile && EXL3I_MOE_ALDS) {
+  if (!single_tile && a->rw != 32 && EXL3I_MOE_ALDS) {
     const size_t kc = mode == 1 ? 2 : 4;
     const size_t ap = 16 * kc + 8;
-    const size_t slab_bytes = 2 * (size_t)mats * (size_t)(16 * (a->rw == 32 ? 2 : EXL3I_MOE_MT)) * ap * 2;
+    const size_t slab_bytes = 2 * (size_t)mats * (size_t)(16 * EXL3I_MOE_MT) * ap * 2;
     size_t alds_need = slab_bytes;
     if (gf2_lds_bytes > 0)
       alds_need = ((slab_bytes + 255) & ~(size_t)255) + gf2_lds_bytes;
@@ -977,21 +1048,29 @@ static int exl3i_moe_launch_t(const Exl3iMoe* a, void* stream) {
           : mode == 2 ? (const void*)exl3i_moe_gemm_pf_kernel<R, EXL3I_MOE_NPW_DN_PF, 1, 2, false, true, true, false>
                       : (const void*)exl3i_moe_gemm_pf_kernel<R, EXL3I_MOE_NPW_DN_PF, 1, 2, false, false, false, false>;
     } else {
-      gfn = mode == 1 ? (const void*)exl3i_moe_gemm_pf_kernel<R, EXL3I_MOE_NPW_GU_PF4, 2, 4, false, true, false, false>
-          : mode == 2 ? (const void*)exl3i_moe_gemm_pf_kernel<R, EXL3I_MOE_NPW_DN_PF, 1, 4, false, true, true, false>
-                      : (const void*)exl3i_moe_gemm_pf_kernel<R, EXL3I_MOE_NPW_DN_PF, 1, 4, false, false, false, false>;
+      gfn = mode == 1 ? (npw_gu_pf == 4
+                             ? (const void*)exl3i_moe_gemm_pf_kernel<R, 4, 2, EXL3I_MOE_MT, false, true, false, false>
+                             : (const void*)exl3i_moe_gemm_pf_kernel<R, 2, 2, EXL3I_MOE_MT, false, true, false, false>)
+          : mode == 2 ? (const void*)exl3i_moe_gemm_pf_kernel<R, EXL3I_MOE_NPW_DN_PF, 1, EXL3I_MOE_MT, false, true, true, false>
+                      : (const void*)exl3i_moe_gemm_pf_kernel<R, EXL3I_MOE_NPW_DN_PF, 1, EXL3I_MOE_MT, false, false, false, false>;
     }
   } else {
-    // Chain decode down always (both DOT M==1 and WMMA M==2..8: lets the tiny M-block
-    // gather_hc_write / ar_gather_hc_write launch at 0us gap with zero starvation/deadlock);
-    // also chain DOT gate_up when eff_wgs <= 16 (EP ranks where active WGs leave ample CU slots
-    // for router+shared).
-    const bool chain_dot = is_dot && ch_u && (mode == 0 || eff_wgs <= 16);
-    const bool chain_wmma_dn = !is_dot && ch_u && (mode == 0);
-    gfn = is_dot ? (chain_dot ? moe_fn_dec<R, true, r4dchain>(mode, npw_gu, npw_dn, rot_in_gemm, ks)
-                              : moe_fn_dec<R, true, Exl3iUnchained>(mode, npw_gu, npw_dn, rot_in_gemm, ks))
-                 : (chain_wmma_dn ? moe_fn_dec_dn<R, false, r4dchain>(npw_dn, rot_in_gemm, ks)
-                                  : moe_fn_dec<R, false, Exl3iUnchained>(mode, npw_gu, npw_dn, rot_in_gemm, ks));
+    // Chain decode down always (both DOT M==1 and WMMA M==2..32: lets down launch at 0us gap behind
+    // gate_up AND lets gather_hc_write / ar_gather_hc_write launch at 0us gap behind down).
+    // For gate_up: full r4dchain when DOT & eff_wgs <= 16 (EP ranks where active WGs leave ample CU
+    // slots for router+shared), else r4dchain_ord (ordered entry avoids starving router/shared, while
+    // exit increments chain_ctr so down launches with ordered=false and 0us AQL barrier gap!).
+    const bool chain_full = ch_u && (mode == 0 || (is_dot && eff_wgs <= 16));
+    const bool chain_ord  = ch_u && !chain_full;
+    if (is_dot) {
+      gfn = chain_full ? moe_fn_dec<R, true, r4dchain>(mode, npw_gu, npw_dn, rot_in_gemm, ks)
+          : chain_ord  ? moe_fn_dec_gu<R, true, r4dchain_ord>(mode, npw_gu, npw_dn, rot_in_gemm, ks)
+                       : moe_fn_dec<R, true, Exl3iUnchained>(mode, npw_gu, npw_dn, rot_in_gemm, ks);
+    } else {
+      gfn = chain_full ? moe_fn_dec_dn<R, false, r4dchain>(npw_dn, rot_in_gemm, ks)
+          : chain_ord  ? moe_fn_dec_gu<R, false, r4dchain_ord>(mode, npw_gu, npw_dn, rot_in_gemm, ks)
+                       : moe_fn_dec<R, false, Exl3iUnchained>(mode, npw_gu, npw_dn, rot_in_gemm, ks);
+    }
   }
   if (hipLaunchKernel(gfn, grid, block, args, smem, st) != hipSuccess) return RAD_E_DEVICE;
   return RAD_OK;

@@ -124,6 +124,7 @@ struct RateInt {
   static constexpr int CBV = CB;
   static constexpr int NW = Plan<BITS>::NW;
   static constexpr bool K4 = BITS == 4;
+  static constexpr bool K56 = (BITS == 5 || BITS == 6);
   static __device__ __forceinline__ constexpr int words(int) { return Plan<BITS>::WORDS; }
   int woff[2][NW];
   unsigned shift[2];
@@ -187,6 +188,7 @@ struct RateFrac {
   static constexpr int CBV = CB;
   static constexpr int NW = MODE == 2 ? 3 : 2;
   static constexpr bool K4 = false;
+  static constexpr bool K56 = false;
   static __device__ __forceinline__ int words(int m) { return m / 2; }
   // off[r][i]: state i's offset below e3 (i 0..2; state 3 ends at e3, offset 0); xp[r]: the run's salts as the packed
   // pairs (0, 1), (2, 3) (MODE 1; 0 otherwise)

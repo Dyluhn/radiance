@@ -2017,6 +2017,17 @@ __device__ __forceinline__ void moe_gemm_bf16_body(R4D_MOE16_PARAMS) {
     }
     const uint32_t n0 = blockIdx.y * FN;
 
+    /* Dropped slots past the live count, zeroed by exactly one of a tile's blocks. */
+    const uint32_t live = (uint32_t)off[n_expert];
+    if (!ES || jrun == 0)
+    for (uint32_t r = (r0 > live ? r0 : live); r < rN; ++r)
+        for (uint32_t c = tid; c < FN && n0 + c < N; c += NTHR)
+            Y[(size_t)r * y_ld + n0 + c] = 0;
+    if constexpr (AL) { if (tail) return; }
+    /* Fast exit when no routed slots fall in this block's range (e.g. protected experts with 0 tokens). */
+    const uint32_t s0_all = (uint32_t)off[0];
+    if (live <= s0_all || rN <= s0_all || r0 >= live) return;
+
     for (uint32_t r = tid; r < FM; r += NTHR) {
         const uint32_t i = r0 + r;
         int32_t t = -1;
@@ -2027,14 +2038,6 @@ __device__ __forceinline__ void moe_gemm_bf16_body(R4D_MOE16_PARAMS) {
         s_tok[r] = t;
     }
     __syncthreads();
-
-    /* Dropped slots past the live count, zeroed by exactly one of a tile's blocks. */
-    const uint32_t live = (uint32_t)off[n_expert];
-    if (!ES || jrun == 0)
-    for (uint32_t r = (r0 > live ? r0 : live); r < rN; ++r)
-        for (uint32_t c = tid; c < FN && n0 + c < N; c += NTHR)
-            Y[(size_t)r * y_ld + n0 + c] = 0;
-    if constexpr (AL) { if (tail) return; }
 
     /* The expert of the block's first run, found the three ways moe_gemm_q_kernel finds it. */
     uint32_t e = 0;
@@ -2196,6 +2199,150 @@ __device__ __forceinline__ void moe_gemm_bf16_body(R4D_MOE16_PARAMS) {
         ++run;
         if (ES) break;
     }
+}
+
+/* Expert-parallel bf16 MoE body for small expert tables (e.g. <= 8 protected super-experts) at
+ * decode/verify heights: blockIdx.x in [0, n_expert) owns expert e directly across all N/FN
+ * column tiles in parallel (zero serialization across experts, zero blockmap launch, immediate
+ * 2-cycle exit for empty experts); blockIdx.x == n_expert zeroes dropped rows [off[n_expert], T). */
+template <uint32_t MT, uint32_t NTL, uint32_t WGM, uint32_t WGN>
+__device__ __forceinline__ void moe_gemm_bf16_ep_body(R4D_MOE16_PARAMS) {
+    constexpr uint32_t FM = MT * 16, FN = NTL * 16;
+    constexpr uint32_t NTHR = WGM * WGN * kWave;
+    constexpr uint32_t WM = MT / WGM, WN = NTL / WGN;
+    constexpr uint32_t kCPR = kBK16 / 8;
+    constexpr uint32_t kAC = (FM * kCPR + NTHR - 1) / NTHR;
+    constexpr uint32_t kBC = (FN * kCPR + NTHR - 1) / NTHR;
+    static_assert(MT % WGM == 0 && NTL % WGN == 0, "the wave grid must divide the tile");
+
+    const uint32_t tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
+    const uint32_t wgm = wave / WGN, wgn = wave % WGN;
+    const uint32_t n0 = blockIdx.y * FN;
+    const uint32_t e = blockIdx.x;
+    if (e >= n_expert) {
+        /* Tail block: zero any dropped slots past off[n_expert]. */
+        const uint32_t live = (uint32_t)off[n_expert];
+        for (uint32_t r = live; r < T; ++r)
+            for (uint32_t c = tid; c < FN && n0 + c < N; c += NTHR)
+                Y[(size_t)r * y_ld + n0 + c] = 0;
+        return;
+    }
+
+    const uint32_t e_lo = (uint32_t)off[e];
+    const uint32_t e_hi_raw = (uint32_t)off[e + 1];
+    const uint32_t e_hi = e_hi_raw < T ? e_hi_raw : T;
+    if (e_lo >= e_hi) return;
+
+    __shared__ __attribute__((aligned(16))) uint16_t s_a[FM * kP16];
+    __shared__ __attribute__((aligned(16))) uint16_t s_b[FN * kP16];
+    __shared__ int32_t s_tok[FM];
+    const uint16_t* Wp = (const uint16_t*)wtab_at(Wt, w_s0, e);
+
+    for (uint32_t r0 = e_lo; r0 < e_hi; r0 += FM) {
+        const uint32_t rN = (r0 + FM < e_hi) ? (r0 + FM) : e_hi;
+        const uint32_t nr = rN - r0;
+        for (uint32_t r = tid; r < FM; r += NTHR) {
+            int32_t t = -1;
+            if (r < nr) {
+                const int32_t f = sorted[r0 + r];
+                t = f < 0 ? -1 : (a_sorted ? (int32_t)(r0 + r) : f / (int32_t)top_k);
+            }
+            s_tok[r] = t;
+        }
+        __syncthreads();
+
+        const bool wlive = (wgm * WM * 16 < nr);
+        mb_v8f acc[WM][WN];
+#pragma unroll
+        for (uint32_t i = 0; i < WM; ++i)
+#pragma unroll
+            for (uint32_t j = 0; j < WN; ++j) acc[i][j] = (mb_v8f)(0.0f);
+
+        uint4 apre[kAC], bpre[kBC];
+        bool aok[kAC], bok[kBC];
+        auto issue = [&](uint32_t k0) {
+#pragma unroll
+            for (uint32_t p = 0; p < kAC; ++p) {
+                const uint32_t c = tid + p * NTHR;
+                if (c >= FM * kCPR) continue;
+                const uint32_t r = c / kCPR, kk = (c % kCPR) * 8;
+                const int32_t tok = s_tok[r];
+                aok[p] = tok >= 0 && r < nr;
+                apre[p] = *(const uint4*)(A + (size_t)(aok[p] ? tok : 0) * a_ld + k0 + kk);
+            }
+#pragma unroll
+            for (uint32_t p = 0; p < kBC; ++p) {
+                const uint32_t c = tid + p * NTHR;
+                if (c >= FN * kCPR) continue;
+                const uint32_t r = c / kCPR, kk = (c % kCPR) * 8;
+                bok[p] = (n0 + r) < N;
+                bpre[p] = *(const uint4*)(Wp + (size_t)(bok[p] ? n0 + r : N - 1) * w_ld + k0 + kk);
+            }
+        };
+        issue(0);
+
+        for (uint32_t k0 = 0; k0 < K; k0 += kBK16) {
+            lds_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "global");
+#pragma unroll
+            for (uint32_t p = 0; p < kAC; ++p) {
+                const uint32_t c = tid + p * NTHR;
+                if (c >= FM * kCPR) continue;
+                *(uint4*)(s_a + (c / kCPR) * kP16 + (c % kCPR) * 8) =
+                    aok[p] ? apre[p] : make_uint4(0, 0, 0, 0);
+            }
+#pragma unroll
+            for (uint32_t p = 0; p < kBC; ++p) {
+                const uint32_t c = tid + p * NTHR;
+                if (c >= FN * kCPR) continue;
+                *(uint4*)(s_b + (c / kCPR) * kP16 + (c % kCPR) * 8) =
+                    bok[p] ? bpre[p] : make_uint4(0, 0, 0, 0);
+            }
+            if (k0 + kBK16 < K) issue(k0 + kBK16);
+            lds_barrier();
+
+            if (!wlive) continue;
+#pragma unroll
+            for (uint32_t ks = 0; ks < kBK16; ks += 16) {
+                mb_v8bf af[WM], bf[WN];
+#pragma unroll
+                for (uint32_t i = 0; i < WM; ++i) {
+                    if ((wgm * WM + i) * 16 >= nr) continue;
+                    af[i] = mb_frag(s_a + (wgm * WM + i) * 16 * kP16 + ks, lane);
+                }
+#pragma unroll
+                for (uint32_t j = 0; j < WN; ++j)
+                    bf[j] = mb_frag(s_b + (wgn * WN + j) * 16 * kP16 + ks, lane);
+#pragma unroll
+                for (uint32_t i = 0; i < WM; ++i) {
+                    if ((wgm * WM + i) * 16 >= nr) continue;
+#pragma unroll
+                    for (uint32_t j = 0; j < WN; ++j) acc[i][j] = mb_mma(af[i], bf[j], acc[i][j]);
+                }
+            }
+        }
+
+#pragma unroll
+        for (uint32_t i = 0; i < WM; ++i)
+#pragma unroll
+            for (uint32_t j = 0; j < WN; ++j)
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) {
+                    const uint32_t r = (wgm * WM + i) * 16 + 8 * (lane >> 4) + t;
+                    const uint32_t c = (wgn * WN + j) * 16 + (lane & 15u);
+                    if (r >= nr || n0 + c >= N) continue;
+                    Y[(size_t)(r0 + r) * y_ld + n0 + c] = f32_to_bf16(acc[i][j][t]);
+                }
+        if (r0 + FM < e_hi) __syncthreads();
+    }
+}
+
+template <uint32_t MT, uint32_t NTL, uint32_t WGM, uint32_t WGN, class CH>
+__global__ __launch_bounds__(WGM * WGN * kWave)
+void moe_gemm_bf16_ep_kernel(R4D_MOE16_PARAMS) {
+    if (CH::on) r4d_chain_wait();
+    moe_gemm_bf16_ep_body<MT, NTL, WGM, WGN>(A, Wt, w_s0, sorted, off, Y, T, N, K, n_expert, top_k, a_sorted, a_ld, w_ld, y_ld, map);
+    if (CH::on) r4d_chain_done();
 }
 
 /* The kernel around the body, as moe_gemm_q_kernel around its own: CH `r4dchain` is the chained
@@ -3085,7 +3232,10 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
          * The map builder's LDS tables hold kMaxExpert + 1 entries, so wider expert counts take the
          * uniform grid regardless of scratch. */
         const long long cap = r4d_blockmap_cap(T, n_expert, kPrefillRows);
-        uint32_t* map = (form != 3 && n_expert <= (long long)kMaxExpert && a->scratch &&
+        /* Skip moe_blockmap_kernel for tiny protected-expert tables (n_expert <= 8, T <= 256):
+         * avoids an extra launch & barrier and lets empty layers exit after 1 scalar load. */
+        const bool skip_map = (n_expert <= 8 && T <= 256);
+        uint32_t* map = (!skip_map && form != 3 && n_expert <= (long long)kMaxExpert && a->scratch &&
                          a->scratch_bytes >= r4d_blockmap_bytes(cap))
                             ? (uint32_t*)a->scratch : nullptr;
         /* The 128-column tile where no column tile straddles two parts of the weight. */
@@ -3322,7 +3472,33 @@ extern "C" int r4d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
      * few plain experts beside a quantised table are a table of at most eight, which a verify
      * step's forty slots put in the prefill form, run map included. */
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && T <= 1024;
-    if ((form == 0 && r4d_moe_decode_band(T, n_expert)) || form == 2) {
+    /* Expert-parallel fast path for small protected BF16 super-expert tables (n_expert <= 8) up to
+     * verify heights (T <= 512): every active expert runs in parallel across all column tiles with
+     * zero blockmap launch and immediate exit on empty experts. */
+    if (form == 0 && n_expert <= 8 && T <= 256) {
+        const long long max_tok_est = (T + top_k - 1) / top_k;
+        const unsigned gx_ep = (unsigned)(n_expert + 1);
+#define R4D_MOE16_EP(MT_, NTL_, WGM_, WGN_, NY_, CH_)                                            \
+        R4D_EMIT(stream, (moe_gemm_bf16_ep_kernel<MT_, NTL_, WGM_, WGN_, CH_>),                  \
+                 dim3(gx_ep, (unsigned)(NY_)), dim3((unsigned)(WGM_ * WGN_ * kWave)), 0,         \
+                 (const uint16_t*)A->data, tab, w_s0,                                            \
+                 (const int32_t*)sorted->data, (const int32_t*)off->data,                        \
+                 (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,                      \
+                 (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)(a_sorted ? 1 : 0),              \
+                 (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, nullptr)
+#define R4D_MOE16_EPC(MT_, NTL_, WGM_, WGN_, NY_)                                                \
+        (chain ? R4D_MOE16_EP(MT_, NTL_, WGM_, WGN_, NY_, r4dchain)                              \
+               : R4D_MOE16_EP(MT_, NTL_, WGM_, WGN_, NY_, R4dUnchained))
+        if (max_tok_est <= 16) {
+            if (N <= 512 && (N % 32) == 0) emit_rc = R4D_MOE16_EPC(1, 2, 1, 2, N / 32);
+            else                           emit_rc = R4D_MOE16_EPC(1, 4, 1, 4, ny);
+        } else {
+            if (N <= 512 && (N % 32) == 0) emit_rc = R4D_MOE16_EPC(2, 2, 2, 2, N / 32);
+            else                           emit_rc = R4D_MOE16_EPC(2, 4, 2, 2, ny);
+        }
+#undef R4D_MOE16_EPC
+#undef R4D_MOE16_EP
+    } else if ((form == 0 && r4d_moe_decode_band(T, n_expert)) || form == 2) {
         const unsigned tiles = (unsigned)((T + 15) / 16);
 #define R4D_MOE16D(CH_)                                                                          \
         R4D_EMIT(stream, (moe_gemm_bf16_kernel<1, 4, 1, 4, true, false, false, CH_>),            \
@@ -3337,7 +3513,10 @@ extern "C" int r4d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
 #undef R4D_MOE16D
     } else {
         const long long cap = r4d_blockmap_cap(T, n_expert, kPrefillRows);
-        uint32_t* map = (form != 3 && n_expert <= (long long)kMaxExpert && a->scratch &&
+        /* Skip moe_blockmap_kernel for tiny protected-expert tables (n_expert <= 8, T <= 256):
+         * avoids an extra launch & barrier and lets empty layers exit after 1 scalar load. */
+        const bool skip_map = (n_expert <= 8 && T <= 256);
+        uint32_t* map = (!skip_map && form != 3 && n_expert <= (long long)kMaxExpert && a->scratch &&
                          a->scratch_bytes >= r4d_blockmap_bytes(cap))
                             ? (uint32_t*)a->scratch : nullptr;
         /* The 128-column, eight-wave tile wherever the width allows, as in the fp8 forms. */

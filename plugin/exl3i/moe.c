@@ -24,14 +24,14 @@ static int64_t align256(int64_t b) { return (b + 255) / 256 * 256; }
  *   - rw = 1  (MT=1 DOT v_dot2_f32_f16 + LDS-direct rotate + compact 1-row epilogue): M == 1 decode (zero re-reads);
  *   - rw = 16 (MT=1 WMMA) while avg tokens/expert < 4 and M <= 64 (multi-stream decode / MTP verify);
  *   - rw = 32 (MT=2) while avg tokens/expert < 24 (medium prefill);
- *   - rw = 64 (MT=4) for large prefill where expert runs average >= 24..64 rows. */
+ *   - rw = 16*EXL3I_MOE_MT (MT=5, rw=80) for large prefill where expert runs average >= 24..64 rows (avoids Poisson-64 split). */
 static int form_rw(int op, int64_t T, int64_t top_k, int64_t n_expert) {
     (void)op;
     const char* f = getenv("EXL3I_MOE_FORM");
     if (f && !strcmp(f, "dot")) return 1;
     if (f && !strcmp(f, "decode")) return 16;
     if (f && !strcmp(f, "prefill2")) return 32;
-    if (f && !strcmp(f, "prefill4")) return 64;
+    if (f && !strcmp(f, "prefill4")) return 16 * EXL3I_MOE_MT;
     if (f && !strcmp(f, "prefill")) return 16 * EXL3I_MOE_MT;
     const int64_t M = (T + top_k - 1) / top_k;
     if (M == 1 && T <= top_k) return 1;
@@ -45,7 +45,7 @@ static int form_rw(int op, int64_t T, int64_t top_k, int64_t n_expert) {
  * Sweep-verified on gfx1201 (64 CUs): never split short-K down (K=512, nkb=4 -> KS>1 adds +2..7 us);
  * on gate_up (K=2048, nkb=16, ncb=4), KS=8/4 fills CUs at low concurrency and KS=1 avoids kpart overhead above 128 WGs. */
 static int pick_ksn(int64_t T, int64_t n_expert, int64_t K, int64_t y_cols, int rw, int prep) {
-    if ((rw != 1 && rw != 16) || prep) return 1;
+    if ((rw != 1 && rw != 16) || prep || T > 64) return 1;
     const int64_t nkb = K / 128;
     if (nkb < 8) return 1;
     const int64_t ncb = y_cols / 128;
@@ -180,7 +180,7 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
         k->cols = (int32_t)g.K;
     }
     const int rw = form_rw(op, T, g.top_k, g.n_expert);
-    const int prep = (rw > 16) || (T > 64);
+    const int prep = (rw > 16) || (T > 256);
     const int ksn = pick_ksn(T, g.n_expert, g.K, g.y_cols, rw, prep);
     const int64_t ub = exl3i_moe_unit_bytes(T, g.n_expert, rw);
     const int64_t kb = ksn > 1 ? kctr_bytes_for(&g, T, rw) : 0;
@@ -260,12 +260,15 @@ static int check(int op, int operand, const RadParam* p, int n_p, const RadEncod
     if (n_planes != 1 || !sel || !planes || sel[0] < 0 || sel[0] >= (int)enc->n_planes) return RAD_E_SHAPE;
     if (strcmp(enc->plane[sel[0]].role, exl3i_moe_role(pl)) != 0) return RAD_E_SHAPE;
     if (planes[0].rank != 2) return RAD_E_SHAPE;
-    if (pl == EXL3I_MP_DN_SUH) {   /* down's suh: a plane of the DOWN weight [hidden, y_cols]; its rate is down's own */
-        if (ec != g.y_cols || planes[0].dtype != RAD_F16 || planes[0].shape[0] * planes[0].shape[1] != g.y_cols)
+    if (pl == EXL3I_MP_DN_SUH) {   /* down's suh: a plane of the DOWN weight [hidden, y_cols] (or TP slice of it) */
+        if (g.y_cols > ec || ec % g.y_cols || planes[0].dtype != RAD_F16 ||
+            planes[0].shape[0] * planes[0].shape[1] != g.y_cols)
             return RAD_E_SHAPE;
     } else {
         if (em != g.m) return RAD_E_DTYPE;
-        if (er != g.N || ec != g.K || stacked != (op == EXL3I_MOE_GATE_UP)) return RAD_E_SHAPE;   /* whole experts */
+        if (g.N > er || g.K > ec || er % g.N || ec % g.K || stacked != (op == EXL3I_MOE_GATE_UP))
+            return RAD_E_SHAPE;
+        if (km && (g.N != er || g.K != ec)) return RAD_E_DTYPE;
         if (pl == EXL3I_MP_RECORD) {
             if (planes[0].dtype != RAD_U32) return RAD_E_DTYPE;
             if (planes[0].shape[0] != g.N / 16 || planes[0].shape[1] != exl3i_row_words(g.K, em)) return RAD_E_SHAPE;

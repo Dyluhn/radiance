@@ -2836,7 +2836,7 @@ template <> struct Wq<GG_Q8_0> : WqBase {
     __device__ static __forceinline__ void reload(const uint8_t* row, int s, int h, uint32_t* r) {
         if constexpr (J & 1) load1(row, s, h, J >> 1, r);
     }
-    __device__ static __forceinline__ float scale(const uint32_t* r, int q, int) { return gg_wm_fin(gg_h2f(r[5 * q])); }
+    __device__ static __forceinline__ float scale(const uint32_t* r, int q, int) { return gg_wm_fin(gg_h2f_hw(r[5 * q])); }
     template <int J>
     __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t* r, int, const Pf&, int) {
         constexpr int B0 = 5 * (J >> 1) + 1 + 2 * (J & 1);
@@ -3667,7 +3667,7 @@ int gg_weight2(const RadTensor* w, const GgType* gt, long long N, long long K, i
 
 /* r4d_ggml_wmma.hip: the decode band over IQ2_XXS and Q8_0 with the bf16 WMMA; 1 = not served. */
 extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
-                                  void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s);
+                                  void* y, long long y_ld, int f32out, int M, int N, int K, int chain, RadStream s);
 extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long long w_ld, long long w_es,
                                  const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
                                  int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
@@ -3707,8 +3707,9 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     /* IQ2_XXS and Q8_0 over the whole decode band: the bf16 WMMA of r4d_ggml_wmma.hip (exact
      * products, a sum order that depends on K alone, so a row keeps its bits at every M here). */
     if (M <= kGgDecodeRows && x_al && (ty == GG_IQ2_XXS || ty == GG_Q8_0)) {
+        const int chain = r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0;
         const int wr = r4d_ggml_wmma_gemm(ty == GG_IQ2_XXS, w->data, w_ld, x->data, x_ld, y->data, y_ld,
-                                          logits ? 1 : 0, (int)M, (int)N, (int)K, s);
+                                          logits ? 1 : 0, (int)M, (int)N, (int)K, chain, s);
         if (wr != 1) return wr;
     }
     if (M <= kGgDecodeRows) {

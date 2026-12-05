@@ -6,8 +6,9 @@
 #include <hip/hip_runtime.h>
 #include "rad_abi.h"
 
-struct r4dchain      { static constexpr bool on = true; };
-struct Exl3iUnchained { static constexpr bool on = false; };
+struct r4dchain       { static constexpr bool on = true;  static constexpr bool wait = true;  static constexpr bool done = true;  };
+struct r4dchain_ord   { static constexpr bool on = true;  static constexpr bool wait = false; static constexpr bool done = true;  };
+struct Exl3iUnchained { static constexpr bool on = false; static constexpr bool wait = false; static constexpr bool done = false; };
 
 struct Exl3iChainRec {
     unsigned long long  magic, target;
@@ -26,9 +27,9 @@ static __device__ __forceinline__ const Exl3iChainRec* exl3i_chain_rec() {
     return r;
 }
 
-static __device__ __forceinline__ void exl3i_chain_wait() {
+static __device__ __forceinline__ bool exl3i_chain_wait() {
     const Exl3iChainRec* r = exl3i_chain_rec();
-    if (!r) return;
+    if (!r) return false;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
         const unsigned long long target = r->target;
         unsigned long long* ctr = r->ctr;
@@ -50,6 +51,7 @@ static __device__ __forceinline__ void exl3i_chain_wait() {
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     asm volatile("s_dcache_inv" ::: "memory");
+    return true;
 }
 
 static __device__ __forceinline__ void exl3i_chain_done() {

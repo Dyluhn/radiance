@@ -485,13 +485,14 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
           st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out.u);
       } else {  // EPI 2: y = bf16((had * 1/sqrt(128)) * svh)
         float r[8], sv[8];
-        if constexpr (EPIC && OPW % 2 == 0) {  // each pair of the wave's tiles from one pass (even o computes, odd o reuses)
-          if (o % 2 == 0) {
+        if constexpr (EPIC) {  // pair even/odd tiles (bit-exact across OPW=1 and OPW=2; breaks 8-deep FMA chain)
+          if (OPW % 2 != 0 || o % 2 == 0) {
+            const int te = t & ~1;
 #pragma unroll
             for (int e = 0; e < 8; e++) { epc_e[e] = 0.f; epc_o[e] = 0.f; }
 #pragma unroll
             for (int t2 = 0; t2 < 8; t2++) {
-              const float sg = (__builtin_popcount(t & t2) & 1) ? -1.f : 1.f;
+              const float sg = (__builtin_popcount(te & t2) & 1) ? -1.f : 1.f;
               const v4f a = *(const v4f*)(xs + t2 * 256 + lane * 8);
               const v4f b = *(const v4f*)(xs + t2 * 256 + lane * 8 + 4);
               float* acc8 = (t2 & 1) ? epc_o : epc_e;
@@ -503,7 +504,7 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
             }
           }
 #pragma unroll
-          for (int e = 0; e < 8; e++) r[e] = o % 2 == 0 ? epc_e[e] + epc_o[e] : epc_e[e] - epc_o[e];
+          for (int e = 0; e < 8; e++) r[e] = (t & 1) ? epc_e[e] - epc_o[e] : epc_e[e] + epc_o[e];
         } else {
           had_tiles(xs, t, lane, r);
         }
