@@ -150,7 +150,14 @@ static inline int cfg_for(const RadArgs* a, long long K, long long M, long long 
      * divide or that overruns the bound falls back to pick_sk, since the auto path must serve
      * every shape. */
     int sk_pin = 0;
-    if (br == BR_W2A8 && c->mb <= 0 && out->mb >= 2) {
+    if (br == BR_W2A8 && c->mb <= 0 && out->mb >= 3) {
+        /* Past 32 rows (e.g. C=8 DFlash2 M=56): MB=4, NPW=2 keeps 8 accumulators (zero spill),
+         * reads the 136 MiB draft head ONCE, and SK=1 avoids LDS reduction across 7760 blocks
+         * (421 us vs 508 us at MB=2, NPW=4, SK=8). */
+        out->mb  = 4;
+        out->npw = 2;
+        sk_pin   = 1;
+    } else if (br == BR_W2A8 && c->mb <= 0 && out->mb == 2) {
         out->mb  = 2;
         out->npw = 4;
         sk_pin   = 8;

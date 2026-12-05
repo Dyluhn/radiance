@@ -297,7 +297,7 @@ __device__ __forceinline__ v4f dec8_q8(unsigned lo, unsigned hi) {   // 8 int8 (
 template <int MT, int MR, typename OT, typename CH_ = R4dUnchained>
 __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict__ W,
         const __hip_bfloat16* __restrict__ x, long x_ld, OT* __restrict__ y, long y_ld, int M, int N, int K) {
-    __shared__ float sP[KW][MT][16][16];
+    __shared__ float sP[KW][16][16];
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
     const int c = lane & 15, h = lane >> 4;
@@ -344,52 +344,59 @@ __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict_
             const bool mine = (j >> 1) == h;
             const bool isB = j & 1;
             const float db = h2f(mine ? (isB ? dB : dA) : (isB ? rdB : rdA));
-            v8f dd[MT];
-#pragma unroll
-            for (int s = 0; s < 2; ++s) {
-                unsigned lo, hi;
-                if (mine) {
-                    const unsigned a0 = isB ? qb[4*s] : qa[4*s], a1 = isB ? qb[4*s + 1] : qa[4*s + 1];
-                    const unsigned a2 = isB ? qb[4*s + 2] : qa[4*s + 2], a3 = isB ? qb[4*s + 3] : qa[4*s + 3];
-                    lo = h ? a2 : a0; hi = h ? a3 : a1;
-                }
-                else      { lo = isB ? rb[2*s] : ra[2*s]; hi = isB ? rb[2*s + 1] : ra[2*s + 1]; }
-                const v4f bf = dec8_q8(lo, hi);
-                const int k0 = q * 128 + j * 32 + s * 16 + h * 8;
-#pragma unroll
-                for (int t = 0; t < MT; ++t) {
-                    const int m = t * 16 + c;
-                    v4f a = {0.f, 0.f, 0.f, 0.f};
-                    if (m < M) a = *(const v4f*)(x + (size_t)m * x_ld + k0);
-                    dd[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd[t] : zero);
-                }
+            /* Decode both 16-K halves (s=0, s=1) once before looping over MT tiles so only one
+             * v8f accumulator `dd` is live instead of `v8f dd[MT]` (saves 24 VGPRs at MT=4!). */
+            v4f bf0, bf1;
+            if (mine) {
+                const unsigned lo0 = h ? (isB ? qb[2] : qa[2]) : (isB ? qb[0] : qa[0]);
+                const unsigned hi0 = h ? (isB ? qb[3] : qa[3]) : (isB ? qb[1] : qa[1]);
+                const unsigned lo1 = h ? (isB ? qb[6] : qa[6]) : (isB ? qb[4] : qa[4]);
+                const unsigned hi1 = h ? (isB ? qb[7] : qa[7]) : (isB ? qb[5] : qa[5]);
+                bf0 = dec8_q8(lo0, hi0);
+                bf1 = dec8_q8(lo1, hi1);
+            } else {
+                bf0 = dec8_q8(isB ? rb[0] : ra[0], isB ? rb[1] : ra[1]);
+                bf1 = dec8_q8(isB ? rb[2] : ra[2], isB ? rb[3] : ra[3]);
             }
+            const int k0_base = q * 128 + j * 32 + h * 8;
 #pragma unroll
-            for (int t = 0; t < MT; ++t)
+            for (int t = 0; t < MT; ++t) {
+                const int m = t * 16 + c;
+                v4f a0 = {0.f, 0.f, 0.f, 0.f}, a1 = {0.f, 0.f, 0.f, 0.f};
+                if (m < M) {
+                    const __hip_bfloat16* xm = x + (size_t)m * x_ld + k0_base;
+                    a0 = *(const v4f*)xm;
+                    a1 = *(const v4f*)(xm + 16);
+                }
+                v8f dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a0, bf0, zero);
+                dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a1, bf1, dd);
 #pragma unroll
-                for (int jj = 0; jj < MR; ++jj) acc[t][jj] = __builtin_fmaf(dd[t][jj], db, acc[t][jj]);
+                for (int jj = 0; jj < MR; ++jj) acc[t][jj] = __builtin_fmaf(dd[jj], db, acc[t][jj]);
+            }
         }
     }
 #pragma unroll
-    for (int t = 0; t < MT; ++t)
+    for (int t = 0; t < MT; ++t) {
+        if (t > 0) __syncthreads();
 #pragma unroll
-        for (int j = 0; j < 8; ++j) sP[wave][t][h * 8 + j][c] = acc[t][j];
-    __syncthreads();
-    for (int e = threadIdx.x; e < MT * 256; e += KW * 32) {
-        const int t = e >> 8, r = (e >> 4) & 15, cc = e & 15;
-        const int m = t * 16 + r;
-        if (m >= M) continue;
-        float sum = 0.f;
+        for (int j = 0; j < 8; ++j) sP[wave][h * 8 + j][c] = acc[t][j];
+        __syncthreads();
+        for (int e = threadIdx.x; e < 256; e += KW * 32) {
+            const int r = e >> 4, cc = e & 15;
+            const int m = t * 16 + r;
+            if (m >= M) continue;
+            float sum = 0.f;
 #pragma unroll
-        for (int w = 0; w < KW; ++w) sum += sP[w][t][r][cc];
-        if constexpr (sizeof(OT) == 4) y[(size_t)m * y_ld + blockIdx.x * 16 + cc] = sum;
-        else y[(size_t)m * y_ld + blockIdx.x * 16 + cc] = __float2bfloat16(sum);
+            for (int w = 0; w < KW; ++w) sum += sP[w][r][cc];
+            if constexpr (sizeof(OT) == 4) y[(size_t)m * y_ld + blockIdx.x * 16 + cc] = sum;
+            else y[(size_t)m * y_ld + blockIdx.x * 16 + cc] = __float2bfloat16(sum);
+        }
     }
     if constexpr (CH_::on) r4d_chain_done();
 }
 
-/* Q8_0 reads the weight ONCE for M <= 48 via MT=1 (1..16), MT=2 (17..32), MT=3 (33..48).
- * IQ2_XXS runs in 16-row passes. Both support r4dchain. */
+/* Q8_0 reads the weight ONCE for M <= 64 via MT=1 (1..16), MT=2 (17..32), MT=3 (33..48),
+ * MT=4 (49..64). IQ2_XXS runs in 16-row passes. Both support r4dchain. */
 template <typename OT>
 int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y, long y_ld, int M,
            int N, int K, int chain, RadStream s) {
@@ -400,11 +407,12 @@ int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y,
     if (!iq2) {
         for (int m0 = 0; m0 < M; ) {
             const int rem = M - m0;
-            const int Mp = rem > 48 ? 48 : rem;
+            const int Mp = rem > 64 ? 64 : rem;
             const __hip_bfloat16* xp = x + (size_t)m0 * x_ld;
             OT* yp = y + (size_t)m0 * y_ld;
             int rc;
-            if (Mp > 32)      rc = GW_L(q8w_kernel, 3, 8);
+            if (Mp > 48)      rc = GW_L(q8w_kernel, 4, 8);
+            else if (Mp > 32) rc = GW_L(q8w_kernel, 3, 8);
             else if (Mp > 16) rc = GW_L(q8w_kernel, 2, 8);
             else              rc = Mp == 1 ? GW_L(q8w_kernel, 1, 1) : Mp <= 2 ? GW_L(q8w_kernel, 1, 2)
                                  : Mp <= 4 ? GW_L(q8w_kernel, 1, 4) : GW_L(q8w_kernel, 1, 8);

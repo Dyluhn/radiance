@@ -180,7 +180,11 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
         k->cols = (int32_t)g.K;
     }
     const int rw = form_rw(op, T, g.top_k, g.n_expert);
-    const int prep = (rw > 16) || (T > 256);
+    const int rot = !(op == EXL3I_MOE_DOWN && g.h_rot);
+    /* Inline rotation & unit scan win all the way through T=512 (C=8 DFlash2 verify steps):
+     * saves 120 launches/step (units+prep) and -14..18 us/layer on TP=2, while down (rot=0)
+     * never needs prep at single-tile widths. */
+    const int prep = (rw > 16) || (rot && T > 512);
     const int ksn = pick_ksn(T, g.n_expert, g.K, g.y_cols, rw, prep);
     const int64_t ub = exl3i_moe_unit_bytes(T, g.n_expert, rw);
     const int64_t kb = ksn > 1 ? kctr_bytes_for(&g, T, rw) : 0;
@@ -192,9 +196,9 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
     q->gate_up = gate_up ? 1 : up_only ? 2 : 0;
     q->rw = rw;
     q->max_units = (int32_t)exl3i_moe_max_units(T, g.n_expert, rw);
-    q->rot = !(op == EXL3I_MOE_DOWN && g.h_rot);
+    q->rot = rot;
     q->prep = prep;
-    q->chain = ((rw == 1 || rw == 16) && !prep && rad_param_geti(a->p, a->n_p, "chain", 0) != 0) ? 1 : 0;
+    q->chain = ((rw == 1 || rw == 16) && rad_param_geti(a->p, a->n_p, "chain", 0) != 0) ? 1 : 0;
     d->x = x->data;
     d->y = y->data;
     d->sorted = (const int32_t*)ts->data;

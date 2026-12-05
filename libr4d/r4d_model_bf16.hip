@@ -2560,7 +2560,7 @@ extern "C" int r4d_rad_sigmoid(const RadArgs* a, RadStream s) {
     if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
 
     return sigmoid_emit(r4d_addr(x), r4d_addr(y), (int)M, (int)n, (int)x_ld, (int)y_ld,
-                        (long)(uintptr_t)s, r4d_geti_or(a, "chain", 0) != 0 && M <= 512) == 0
+                        (long)(uintptr_t)s, r4d_geti_or(a, "chain", 0) != 0 && M <= 2048) == 0
         ? RAD_OK
         : RAD_E_DEVICE;
 }

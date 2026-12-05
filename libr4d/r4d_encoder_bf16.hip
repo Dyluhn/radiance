@@ -349,6 +349,21 @@ __global__ __launch_bounds__(kThreads) void pool_rows_kernel(
         y[(size_t)r * y_ld + i] = f32_to_bf16(mean * mult);
     }
 }
+__global__ __launch_bounds__(kThreads) void r4dchain_pool_rows(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ y, uint32_t n, uint32_t k, float mult,
+    uint32_t x_ld, uint32_t y_ld, uint32_t M) {
+    r4d_chain_wait_vec();
+    const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
+    if (i < n) {
+        for (uint32_t r = blockIdx.y; r < M; r += gridDim.y) {
+            float acc = 0.0f;
+            for (uint32_t j = 0; j < k; ++j) acc += bf2f(x[((size_t)r * k + j) * x_ld + i]);
+            const float mean = bf2f(f32_to_bf16(acc * (1.0f / (float)k)));
+            y[(size_t)r * y_ld + i] = f32_to_bf16(mean * mult);
+        }
+    }
+    r4d_chain_done();
+}
 
 // ---------------------------------------------------------------------------- pool_cols
 // ref_pool_cols: column c of row m of y is the mean of x[m]'s columns [c*k, c*k + k), summed in
@@ -941,16 +956,21 @@ extern "C" int r4d_qk_norm_rope_bf16(long qkv, long pos, long qw, long kw, int M
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
-extern "C" int r4d_pool_rows_bf16(long x, long y, int rows, int n, int k, float mult, int x_ld,
-                                  int y_ld, long stream) {
+static int pool_rows_bf16_emit(long x, long y, int rows, int n, int k, float mult, int x_ld,
+                               int y_ld, long stream, bool chain) {
     if (!x || !y) return -1;
     if (rows <= 0 || n <= 0 || k <= 0) return -2;
-    hipLaunchKernelGGL(pool_rows_kernel, dim3((uint32_t)((n + kThreads - 1) / kThreads),
-                                              grid_rows(rows)),
-                       dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)x, (uint16_t*)y,
-                       (uint32_t)n, (uint32_t)k, mult, (uint32_t)x_ld, (uint32_t)y_ld,
-                       (uint32_t)rows);
+    const dim3 grid((uint32_t)((n + kThreads - 1) / kThreads), grid_rows(rows));
+    hipLaunchKernelGGL((chain && rows <= 64 ? r4dchain_pool_rows : pool_rows_kernel),
+                       grid, dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)x,
+                       (uint16_t*)y, (uint32_t)n, (uint32_t)k, mult, (uint32_t)x_ld,
+                       (uint32_t)y_ld, (uint32_t)rows);
     return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+extern "C" int r4d_pool_rows_bf16(long x, long y, int rows, int n, int k, float mult, int x_ld,
+                                  int y_ld, long stream) {
+    return pool_rows_bf16_emit(x, y, rows, n, k, mult, x_ld, y_ld, stream, false);
 }
 
 extern "C" int r4d_pool_cols_bf16(long x, long y, int rows, int n, int k, float mult, int x_ld,
@@ -1345,9 +1365,9 @@ extern "C" int r4d_rad_pool_rows(const RadArgs* a, RadStream s) {
     const long long y_ld = r4d_rows_pitch(Y, n, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (Mx <= 0 || Mx % k || My < Mx / k) return R4D_NO(RAD_E_SHAPE);
-    return enc_status(r4d_pool_rows_bf16(r4d_addr(X), r4d_addr(Y), (int)(Mx / k), (int)n, (int)k,
-                                         (float)r4d_getf(a, "mult", 1.0), (int)x_ld, (int)y_ld,
-                                         (long)(uintptr_t)s));
+    return enc_status(pool_rows_bf16_emit(r4d_addr(X), r4d_addr(Y), (int)(Mx / k), (int)n, (int)k,
+                                          (float)r4d_getf(a, "mult", 1.0), (int)x_ld, (int)y_ld,
+                                          (long)(uintptr_t)s, r4d_geti_or(a, "chain", 0) != 0));
 }
 
 /* ------------------------------------------------------------------ pool_cols */

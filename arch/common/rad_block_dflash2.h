@@ -304,7 +304,7 @@ struct Dflash2 {
     rad_weight w_fcp[MAX_LAYERS] = {}, w_fcb[MAX_LAYERS] = {};
 
     /* context-pass ops */
-    rad_op op_cfc = 0, op_cnorm = 0, op_crope = 0, op_cstore = 0;
+    rad_op op_cfc = 0, op_cnorm = 0, op_cnorm_q = 0, op_crope = 0, op_cstore = 0;
     rad_op op_cgath = 0;   /* the split fc's all-gather */
     rad_op op_ck[MAX_LAYERS] = {}, op_cv[MAX_LAYERS] = {}, op_cknorm[MAX_LAYERS] = {};
     /* The k norm, the k rotary and the cache store as one launch a layer (qkv_norm_rope_kv_store
@@ -340,7 +340,7 @@ struct Dflash2 {
     /* LiLiCorr: the attention with each layer's sinks, a weight, so one op a layer. */
     rad_weight w_sink[MAX_LAYERS] = {};
     rad_op     op_attn_sink[MAX_LAYERS] = {};
-    rad_op op_act = 0, op_ar = 0, op_add = 0, op_final = 0;
+    rad_op op_act = 0, op_act_q = 0, op_ar = 0, op_add = 0, op_final = 0;
     /* The residual add folded into the norm after it (add_rmsnorm), issued in place of op_add and
      * that norm where it resolves: op_afn[i] after layer i's attention (its feed-forward norm),
      * op_aan[i] after layer i-1's feed-forward (layer i's attention norm, i >= 1), op_afinal after
@@ -760,6 +760,14 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                              RAD_INT("group", qgr), RAD_STR("dtype", g.dtype)),
                   RAD_NOWEIGHTS),
               {w.c}, {w.cq, w.cs});
+    if (cfg.act_i8 && rad_op_declared(b, "rmsnorm_had_quant_i8g")) {
+        const rad_op h = RAD_OP(b, "rmsnorm_had_quant_i8g",
+                                RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("n", g.n_embd),
+                                           RAD_F64("eps", g.eps), RAD_INT("group", qgr),
+                                           RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                                RAD_WEIGHTS(w_hnorm));
+        if (h && rad_op_resolved(b, h)) op_cnorm_q = rw(b, h, {w.c}, {w.cq, w.cs});
+    }
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
         /* One op per weight: an op's declared weight list gives each weight its prefetch interval
@@ -951,12 +959,12 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      * two rmsnorms, the two ropes and kv_store (docs/OPS.md), which stay declared beside it for
      * a library that does not. No YaRN (the fold takes none). */
     {
-        /* Only for a shape a library serves: an op declared for one that resolves to no device
-         * kernel is a hole that refuses startup (Program::device_holes), whether or not it is
-         * issued, so the block asks within libr4d's span for the fold (head_dim 256 to 512 in
-         * steps of 256, bf16 rows, either cache). Qwen3.8's DFlash2 drafter (head_dim 128) keeps
-         * the chain. */
-        const bool fold_shape = g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0 &&
+        /* libr4d and libhalo serve qkv_norm_rope_kv_store at head_dim 256/512 (any KV dtype) and
+         * at head_dim 128 for i8 and bf16 caches (not fp8_e4m3); guarded so an unsupported
+         * combination never refuses startup. */
+        const bool fold_shape = ((g.head_dim == 256 || g.head_dim == 512) ||
+                                 (g.head_dim == 128 &&
+                                  (!std::strcmp(g.kv_dtype, "i8") || !std::strcmp(g.kv_dtype, "bf16")))) &&
                                 !std::strcmp(g.dtype, "bf16");
         if (fold_shape && g.yarn.factor == 0.0f &&
             rad_op_declared(b, "qkv_norm_rope_kv_store")) {
@@ -1005,6 +1013,14 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                               RAD_STR("dtype", g.dtype)),
                    RAD_NOWEIGHTS),
                {w.gate_up}, {w.ffn});
+    if (cfg.act_i8 && rad_op_declared(b, "gated_had_quant_i8g")) {
+        const rad_op h = RAD_OP(b, "gated_had_quant_i8g",
+                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
+                                           RAD_INT("group", qgr), RAD_STR("dtype", g.dtype),
+                                           RAD_STR("act", "silu")),
+                                RAD_NOWEIGHTS);
+        if (h && rad_op_resolved(b, h)) op_act_q = rw(b, h, {w.gate_up}, {w.ffq, w.ffs});
+    }
     if (g.world > 1)
         op_ar = decl_all_reduce(b, g, w.h, g.n_embd, qrows, g.dtype);
     op_add = rw(b, RAD_OP(b, "add",
@@ -1313,8 +1329,13 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),
                     brows(w.c, T), RAD_NONE, w_fc.bref());
     }
-    RAD_ISSUE_N(c, op_cnorm, T, brows(w.c, T), RAD_W(w_hnorm), brows(w.c, T));
-    RAD_ISSUE_N(c, op_qc, T, brows(w.c, T), brows(w.cq, T), brows(w.cs, T));
+    if (op_cnorm_q) {
+        RAD_ISSUE_N(c, op_cnorm_q, T, brows(w.c, T), RAD_NONE, RAD_W(w_hnorm),
+                    brows(w.cq, T), brows(w.cs, T), RAD_NONE);
+    } else {
+        RAD_ISSUE_N(c, op_cnorm, T, brows(w.c, T), RAD_W(w_hnorm), brows(w.c, T));
+        RAD_ISSUE_N(c, op_qc, T, brows(w.c, T), brows(w.cq, T), brows(w.cs, T));
+    }
 
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
@@ -1453,8 +1474,13 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
         } else {
             RAD_ISSUE_N(c, op_gu[i], T, brows(w.h2q, T), brows(w.h2s, T),
                         RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.gate_up, T), RAD_NONE, w_gu[i].bref());
-            RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn, T));
-            RAD_ISSUE_N(c, op_qff, T, brows(w.ffn, T), brows(w.ffq, T), brows(w.ffs, T));
+            if (op_act_q) {
+                RAD_ISSUE_N(c, op_act_q, T, brows(w.gate_up, T),
+                            brows(w.ffq, T), brows(w.ffs, T), RAD_NONE);
+            } else {
+                RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn, T));
+                RAD_ISSUE_N(c, op_qff, T, brows(w.ffn, T), brows(w.ffq, T), brows(w.ffs, T));
+            }
         }
         RAD_ISSUE_N(c, op_dn[i], T, brows(w.ffq, T), brows(w.ffs, T),
                     RAD_W(w_dn[i].w), RAD_W(w_dn[i].s), brows(w.h, T), RAD_NONE, w_dn[i].bref());

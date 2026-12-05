@@ -916,6 +916,12 @@ static int ar_setup(const RadArgs* a, ArCall* c, int shard_nb) {
  * peer arrays and r4d_ar_handshake (r4d_ar_wide.h), as the wide one-shots do. Its launchers live in
  * r4d_ar_gather_Nrank.hip and are declared here, not in r4d.h, since their only caller is this
  * plugin. */
+extern "C" void r4d_ar_gather_2rank_ex(long peer_scratch, long my_scratch, long peer_flags,
+                                       long my_flags, long seq_ctrs, long slot_stride16, long inp,
+                                       long out, long n_elem, long dtype, long rank,
+                                       long row_elems, long stream, long nblocks, long nthreads,
+                                       long drain, long acq, long dpitch, long spitch, long stage,
+                                       long chain);
 extern "C" void r4d_ar_gather_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                     long peer_flags0, long peer_flags1, long peer_flags2,
                                     long my_scratch, long my_flags, long seq_ctrs,
@@ -983,10 +989,11 @@ extern "C" int r4d_rad_ar_gather_2rank(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     traffic_all(in, c.numel, kTrGather);
     R4D_TRY("ar_gather_2rank",
-        r4d_ar_gather_2rank(in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags,
-                            in->my_seq, in->slot16, c.inp, c.out, c.numel, in->dtype, in->rank,
-                            (long)row, (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain,
-                            c.acq, (long)dpitch, (long)spitch, in->my_stage));
+        r4d_ar_gather_2rank_ex(in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags,
+                               in->my_seq, in->slot16, c.inp, c.out, c.numel, in->dtype, in->rank,
+                               (long)row, (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain,
+                               c.acq, (long)dpitch, (long)spitch, in->my_stage,
+                               ar_chain(a, c.numel)));
     return RAD_OK;
 }
 

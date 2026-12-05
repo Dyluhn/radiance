@@ -3704,9 +3704,9 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
      * (decode, a speculative verify pass and a short prefill agree); the tiled kernel sums in
      * another order. */
     (void)gemv;
-    /* IQ2_XXS and Q8_0 over the whole decode band: the bf16 WMMA of r4d_ggml_wmma.hip (exact
-     * products, a sum order that depends on K alone, so a row keeps its bits at every M here). */
-    if (M <= kGgDecodeRows && x_al && (ty == GG_IQ2_XXS || ty == GG_Q8_0)) {
+    /* IQ2_XXS (M <= 48) and Q8_0 (M <= 64, covering C=8 DFlash2 verify steps): the bf16 WMMA of
+     * r4d_ggml_wmma.hip (exact products, a sum order that depends on K alone, chained with r4dchain). */
+    if (((ty == GG_Q8_0 && M <= 64) || (ty == GG_IQ2_XXS && M <= kGgDecodeRows)) && x_al) {
         const int chain = r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0;
         const int wr = r4d_ggml_wmma_gemm(ty == GG_IQ2_XXS, w->data, w_ld, x->data, x_ld, y->data, y_ld,
                                           logits ? 1 : 0, (int)M, (int)N, (int)K, chain, s);

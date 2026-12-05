@@ -180,19 +180,22 @@ static __device__ __forceinline__ void moe_rotate(const Exl3r4dGemm& p, const Pl
   }
 }
 
-// The prefill / medium-batch rotation: one workgroup a unit, before the GEMM (stream-ordered).
-template <int MATS, bool GATHER = (MATS == 2), bool NT_STORE = false>
+// The prefill / medium-batch rotation: one workgroup a unit, before the GEMM (stream-ordered or chained).
+template <int MATS, bool GATHER = (MATS == 2), bool NT_STORE = false, class CH = Exl3iUnchained>
 static __global__ void __launch_bounds__(256) exl3i_moe_prep_kernel(Exl3iMoe q) {
+  if constexpr (CH::wait) exl3i_chain_wait();
   const Exl3r4dGemm& p = q.q.g;
   const int u = (int)blockIdx.x;
-  if (u >= __builtin_amdgcn_readfirstlane(q.units[0])) return;
-  const int* un = q.units + EXL3I_MOE_UNIT_HEAD + 4 * u;
-  const int e = __builtin_amdgcn_readfirstlane(un[0]), rc = __builtin_amdgcn_readfirstlane(un[1]);
-  const int r1 = __builtin_amdgcn_readfirstlane(un[2]);
-  const Planes w = planes_of(p, e);
-  const int lane = (int)threadIdx.x % WAVE32;
-  const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
-  moe_rotate<MATS, GATHER, NT_STORE>(p, w, rc, r1 - rc, wave, 256 / WAVE32, lane, 0, w.cols / 128);
+  if (u < __builtin_amdgcn_readfirstlane(q.units[0])) {
+    const int* un = q.units + EXL3I_MOE_UNIT_HEAD + 4 * u;
+    const int e = __builtin_amdgcn_readfirstlane(un[0]), rc = __builtin_amdgcn_readfirstlane(un[1]);
+    const int r1 = __builtin_amdgcn_readfirstlane(un[2]);
+    const Planes w = planes_of(p, e);
+    const int lane = (int)threadIdx.x % WAVE32;
+    const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
+    moe_rotate<MATS, GATHER, NT_STORE>(p, w, rc, r1 - rc, wave, 256 / WAVE32, lane, 0, w.cols / 128);
+  }
+  if constexpr (CH::done) exl3i_chain_done();
 }
 
 static __device__ __forceinline__ void* rfl_ptr(const void* p) {
@@ -967,7 +970,7 @@ static int exl3i_moe_launch_t(const Exl3iMoe* a, void* stream) {
   const bool rot = a->rot != 0;
   const bool rot_in_gemm = single_tile && !prep && rot;
   const bool ks = single_tile && !prep && a->q.ksn > 1 && a->q.part && a->q.kctr;
-  const bool ch_u = single_tile && !prep && a->chain != 0;
+  const bool ch_u = single_tile && a->chain != 0;
   const int mats = mode == 1 ? 2 : 1;
   // Adaptive NPW: on DOT (M=1), use NPW=1 (16 waves) when few active WGs per rank (eff_wgs <= 16, e.g. TP>=2 EP)
   // and NPW=2 (8 waves) when >= 32 active WGs (TP=1), avoiding LUT/kpart oversubscription.
@@ -985,7 +988,7 @@ static int exl3i_moe_launch_t(const Exl3iMoe* a, void* stream) {
   if (g.cls[0].cols % 128 || g.y_cols % 128 || !a->units || !g.xr) return RAD_E_SHAPE;
   Exl3iMoe q = *a;
   if (!ks) q.q.ksn = 1;
-  bool use_inline = (EXL3I_MOE_INLINE_UNITS != 0) && single_tile && !prep && (g.T <= 256);
+  bool use_inline = (EXL3I_MOE_INLINE_UNITS != 0) && single_tile && !prep && (g.T <= 1024);
   if (use_inline && ks) {
     unsigned* kc = (a->max_units * ncb <= EXL3I_MOE_KCTR_N) ? exl3i_moe_kctr_for(stream, g.y) : nullptr;
     if (kc) q.q.kctr = kc;
@@ -1004,13 +1007,17 @@ static int exl3i_moe_launch_t(const Exl3iMoe* a, void* stream) {
     // Use nontemporal stores when rotated xr exceeds 48 MiB (e.g. M>=1024 prefill) so xr avoids RFO & MALL thrash.
     const size_t xr_bytes = (size_t)g.T * (size_t)mats * (size_t)g.cls[0].cols * 2;
     const bool nt_prep = xr_bytes > (48u << 20);
-    const void* pf = nt_prep
-        ? (mode == 1 ? (const void*)exl3i_moe_prep_kernel<2, true, true>
-         : mode == 2 ? (const void*)exl3i_moe_prep_kernel<1, true, true>
-                     : (const void*)exl3i_moe_prep_kernel<1, false, true>)
-        : (mode == 1 ? (const void*)exl3i_moe_prep_kernel<2, true, false>
-         : mode == 2 ? (const void*)exl3i_moe_prep_kernel<1, true, false>
-                     : (const void*)exl3i_moe_prep_kernel<1, false, false>);
+    const void* pf = (ch_u && !nt_prep)
+        ? (mode == 1 ? (const void*)exl3i_moe_prep_kernel<2, true, false, r4dchain>
+         : mode == 2 ? (const void*)exl3i_moe_prep_kernel<1, true, false, r4dchain>
+                     : (const void*)exl3i_moe_prep_kernel<1, false, false, r4dchain>)
+        : nt_prep
+        ? (mode == 1 ? (const void*)exl3i_moe_prep_kernel<2, true, true, Exl3iUnchained>
+         : mode == 2 ? (const void*)exl3i_moe_prep_kernel<1, true, true, Exl3iUnchained>
+                     : (const void*)exl3i_moe_prep_kernel<1, false, true, Exl3iUnchained>)
+        : (mode == 1 ? (const void*)exl3i_moe_prep_kernel<2, true, false, Exl3iUnchained>
+         : mode == 2 ? (const void*)exl3i_moe_prep_kernel<1, true, false, Exl3iUnchained>
+                     : (const void*)exl3i_moe_prep_kernel<1, false, false, Exl3iUnchained>);
     if (hipLaunchKernel(pf, dim3((unsigned)a->max_units), dim3(256), args, 0, st) != hipSuccess) return RAD_E_DEVICE;
   }
   size_t smem = is_dot ? (size_t)1280
